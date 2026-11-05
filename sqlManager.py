@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from mediapipe.tasks.python.components.containers.landmark import NormalizedLandmark
 from pathlib import Path
@@ -26,9 +27,15 @@ def ensure_tables(conn=None):
         run_id INTEGER PRIMARY KEY AUTOINCREMENT,
         video_id TEXT NOT NULL,
         model_version TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        settings_json TEXT
     )
     """)
+
+    # Databases created before settings_json existed need the column added.
+    runIdColumns = {row[1] for row in cursor.execute("PRAGMA table_info(runIds)")}
+    if "settings_json" not in runIdColumns:
+        cursor.execute("ALTER TABLE runIds ADD COLUMN settings_json TEXT")
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS landmarks (
@@ -64,41 +71,28 @@ def ensure_tables(conn=None):
         conn.close()
 
 
-def recordAndReturnRunId(videoId: str, modelVersion: str):
-    # Open connection to the sample landmarks database.
-    conn = _connect()
-    ensure_tables(conn)
-    cursor = conn.cursor()
-
+def recordAndReturnRunId(cursor: sqlite3.Cursor, videoId: str, modelVersion: str, settings: dict | None = None):
+    # The caller owns the connection, so the caller commits.
     # Get the current run id to insert into the landmarks table.
-    # modelVersion should be the full run settings tag when available.
     # modelVersion is the run settings tag from _build_run_tag (model, weights file, and confidence settings).
+    # settings holds every option the landmarker was created with and is stored as JSON.
+    settingsJson = json.dumps(settings, sort_keys=True) if settings is not None else None
     cursor.execute("""
-    INSERT INTO runIds (video_id, model_version) VALUES (?, ?)
+    INSERT INTO runIds (video_id, model_version, settings_json) VALUES (?, ?, ?)
     RETURNING run_id
-    """, (videoId, modelVersion))
+    """, (videoId, modelVersion, settingsJson))
     runId = cursor.fetchone()[0]
-
-    conn.commit()
-    conn.close()
 
     print(f"Run ID: {runId} inserted for video: {videoId} and model: {modelVersion}")
 
     return runId
 
 
-def recordSampleFrameLandmarks(idx: int, runId: int, landmark: NormalizedLandmark, videoId: str, personId: int, frameNumber: int, timestamp: float):
-    # Open connection to the sample landmarks database.
-    conn = _connect()
-    ensure_tables(conn)
-    cursor = conn.cursor()
-
-    # Record the landmark.
+def recordSampleFrameLandmarks(cursor: sqlite3.Cursor, idx: int, runId: int, landmark: NormalizedLandmark, videoId: str, personId: int, frameNumber: int, timestamp: float):
+    # The caller owns the connection and commits in batches.
     cursor.execute("""
     INSERT INTO landmarks (run_id, video_id, person_id, frame_number, timestamp, idx, x, y, z, visibility, presence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (runId, videoId, personId, frameNumber, timestamp, idx, landmark.x, landmark.y, landmark.z, landmark.visibility, landmark.presence))
-    conn.commit()
-    conn.close()
 
 
 def upsertGroundTruthJoint(videoId: str, frameNumber: int, timestampMs: float, idx: int, x: float, y: float):
@@ -148,12 +142,12 @@ def loadGroundTruth(videoId: str):
 
 
 def loadRunsForVideo(videoId: str):
-    """Return list of (run_id, model_version) for a video."""
+    """Return list of (run_id, model_version, settings_json) for a video. settings_json is None for older runs."""
     conn = _connect()
     ensure_tables(conn)
     cursor = conn.cursor()
     cursor.execute("""
-    SELECT run_id, model_version
+    SELECT run_id, model_version, settings_json
     FROM runIds
     WHERE video_id = ?
     ORDER BY run_id

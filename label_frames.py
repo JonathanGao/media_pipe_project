@@ -1,6 +1,7 @@
 """Interactive OpenCV tool to click ground-truth joints on sampled frames.
 
-Default target: vbPracticeFilm/3672TrackingCropped.mp4
+Run without --video to pick the video from a list of files in the project
+folder (paths are relative to media_pipe_project/).
 
 Controls (per joint):
   left click  - place the current joint
@@ -22,24 +23,9 @@ import cv2
 from mediapipe.tasks.python.vision import PoseLandmark
 
 from sqlManager import deleteGroundTruthFrame, ensure_tables, upsertGroundTruthJoint
+from utils import LABEL_JOINTS, PROJECT_ROOT, prompt_for_video
 
 cwd = Path.cwd()
-
-# Core body joints for labeling (aligned with PoseLandmark indices).
-LABEL_JOINTS = [
-    PoseLandmark.LEFT_SHOULDER,
-    PoseLandmark.RIGHT_SHOULDER,
-    PoseLandmark.LEFT_ELBOW,
-    PoseLandmark.RIGHT_ELBOW,
-    PoseLandmark.LEFT_WRIST,
-    PoseLandmark.RIGHT_WRIST,
-    PoseLandmark.LEFT_HIP,
-    PoseLandmark.RIGHT_HIP,
-    PoseLandmark.LEFT_KNEE,
-    PoseLandmark.RIGHT_KNEE,
-    PoseLandmark.LEFT_ANKLE,
-    PoseLandmark.RIGHT_ANKLE,
-]
 
 
 class FrameLabelState:
@@ -207,8 +193,8 @@ def main():
     parser.add_argument(
         "--video",
         type=Path,
-        default=cwd / "vbPracticeFilm" / "3672TrackingCropped.mp4",
-        help="Path to the source video to label",
+        default=None,
+        help="Path to the source video to label (prompts for one if omitted)",
     )
     parser.add_argument(
         "--video-id",
@@ -230,10 +216,10 @@ def main():
     )
     args = parser.parse_args()
 
-    video_path = args.video
-    video_id = args.video_id or video_path.name
+    video_path = args.video or prompt_for_video(PROJECT_ROOT, action="label")
     if not video_path.exists():
         raise SystemExit(f"Video not found: {video_path}")
+    video_id = args.video_id or video_path.name
 
     label_video(video_path, video_id, num_samples=args.num_samples, start_ms=args.start_ms)
 

@@ -3,30 +3,36 @@
 Compares DB ground_truth rows to landmarks rows for the same video_id.
 Does not compare input vs output video files.
 
-Example:
-  python3 evaluate_runs.py --video-id 3672TrackingCropped.mp4 \\
-      --source-video vbPracticeFilm/3672TrackingCropped.mp4
+Run without arguments to pick a source video from the project folder.
+Checks that the file opens and that ground-truth labels and runs exist
+for that video_id before scoring.
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
 import cv2
 import pandas as pd
-from mediapipe.tasks.python.vision import PoseLandmark
-
 from sqlManager import ensure_tables, loadGroundTruth, loadLandmarksForRun, loadRunsForVideo
+from utils import (
+    LEFT_HIP,
+    LEFT_SHOULDER,
+    PROJECT_ROOT,
+    RIGHT_HIP,
+    RIGHT_SHOULDER,
+    prompt_for_video,
+)
 
 cwd = Path.cwd()
 
-LEFT_SHOULDER = int(PoseLandmark.LEFT_SHOULDER)
-RIGHT_SHOULDER = int(PoseLandmark.RIGHT_SHOULDER)
-LEFT_HIP = int(PoseLandmark.LEFT_HIP)
-RIGHT_HIP = int(PoseLandmark.RIGHT_HIP)
+# A frame counts as "correct person" when the median joint error is within this many
+# torso lengths. Right-person frames sit near 0.1; wrong-person frames are well above 1.
+CORRECT_PERSON_TORSO_RATIO = 0.5
 
 
 def _open_source_dims(source_video: Path) -> tuple[int, int]:
@@ -126,8 +132,16 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
     print(f"GT joints: {len(gt_rows)} across {len(labeled_frames)} frames")
     print(f"Runs: {len(runs)}")
 
+    # Stand-in torso length for frames where the shoulders/hips weren't all labeled.
+    labeled_torsos = [
+        t for t in (_torso_length_px(g, width, height) for g in gt_by_frame.values()) if t is not None
+    ]
+    typical_torso = (
+        statistics.median(labeled_torsos) if labeled_torsos else 0.25 * math.hypot(width, height)
+    )
+
     results = []
-    for run_id, model_version in runs:
+    for run_id, model_version, settings_json in runs:
         landmark_rows = loadLandmarksForRun(run_id, video_id)
         # frame -> person -> idx -> (x, y)
         preds: dict[int, dict[int, dict[int, tuple[float, float]]]] = defaultdict(
@@ -144,6 +158,7 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
         pck_hits_02 = 0
         pck_total = 0
         matched_joints = 0
+        correct_person_frames = 0
 
         for frame_number, gt_by_idx in gt_by_frame.items():
             torso = _torso_length_px(gt_by_idx, width, height)
@@ -157,6 +172,7 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
                 preds.get(frame_number, {}), gt_by_idx, width, height
             )
 
+            frame_errors = []
             for idx, (gx, gy) in gt_by_idx.items():
                 pck_total += 1
                 if idx not in person_joints:
@@ -165,13 +181,22 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
                 px, py = person_joints[idx]
                 err = _pixel_distance(gx, gy, px, py, width, height)
                 errors.append(err)
+                frame_errors.append(err)
                 matched_joints += 1
                 if err <= thr_01:
                     pck_hits_01 += 1
                 if err <= thr_02:
                     pck_hits_02 += 1
 
+            frame_torso = torso if torso is not None else typical_torso
+            if frame_errors and statistics.median(frame_errors) <= CORRECT_PERSON_TORSO_RATIO * frame_torso:
+                correct_person_frames += 1
+
         mpjpe = float(sum(errors) / len(errors)) if errors else float("nan")
+        median_error = float(statistics.median(errors)) if errors else float("nan")
+        correct_person_rate = (
+            correct_person_frames / len(labeled_frames) if labeled_frames else float("nan")
+        )
         pck_01 = (pck_hits_01 / pck_total) if pck_total else float("nan")
         pck_02 = (pck_hits_02 / pck_total) if pck_total else float("nan")
         detection_rate = (
@@ -189,13 +214,16 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
                 "run_id": run_id,
                 "model_version": model_version,
                 "mpjpe_px": mpjpe,
+                "median_error_px": median_error,
                 "pck_0_1": pck_01,
                 "pck_0_2": pck_02,
                 "detection_rate": detection_rate,
+                "correct_person_rate": correct_person_rate,
                 "matched_joints": matched_joints,
                 "labeled_joints": pck_total,
                 "labeled_frames": len(labeled_frames),
                 "detected_labeled_frames": len(frames_with_any_pose),
+                "settings_json": settings_json,
             }
         )
 
@@ -217,9 +245,11 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
         "run_id",
         "model_version",
         "mpjpe_px",
+        "median_error_px",
         "pck_0_1",
         "pck_0_2",
         "detection_rate",
+        "correct_person_rate",
         "matched_joints",
     ]
     with pd.option_context("display.max_colwidth", 80, "display.width", 160):
@@ -228,30 +258,94 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
     return df
 
 
+def _preflight_evaluation(video_id: str, source_video: Path) -> tuple[int, int]:
+    """Validate the video file and DB rows before scoring. Returns (width, height)."""
+    errors: list[str] = []
+
+    if not source_video.exists():
+        errors.append(f"Source video not found: {source_video}")
+    elif not source_video.is_file():
+        errors.append(f"Source video path is not a file: {source_video}")
+    else:
+        try:
+            relative = source_video.resolve().relative_to(PROJECT_ROOT.resolve())
+            if relative.parts and relative.parts[0] == "outputVids":
+                errors.append(
+                    f"Refusing outputVids/ file {source_video.name}. "
+                    "Pick the original source video (labels and landmarks use that video_id)."
+                )
+        except ValueError:
+            # Outside the project folder is allowed if the user typed an absolute path.
+            pass
+
+    width = height = 0
+    if not errors:
+        cap = cv2.VideoCapture(str(source_video))
+        if not cap.isOpened():
+            errors.append(f"Could not open source video: {source_video}")
+        else:
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            cap.release()
+            if width <= 0 or height <= 0:
+                errors.append(f"Invalid source video dimensions: {width}x{height}")
+
+    ensure_tables()
+    gt_rows = loadGroundTruth(video_id)
+    if not gt_rows:
+        errors.append(
+            f"No ground_truth rows for video_id={video_id!r}. "
+            f"Run label_frames.py on this video first."
+        )
+
+    runs = loadRunsForVideo(video_id)
+    if not runs:
+        errors.append(
+            f"No runs found for video_id={video_id!r}. "
+            "Process the video with main.py so landmarks are stored under the same video_id."
+        )
+
+    if errors:
+        raise SystemExit("Cannot evaluate yet:\n- " + "\n- ".join(errors))
+
+    return width, height
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Evaluate landmark runs against ground-truth labels for one video."
     )
     parser.add_argument(
-        "--video-id",
-        type=str,
-        default="3672TrackingCropped.mp4",
-        help="video_id used in landmarks / ground_truth tables",
-    )
-    parser.add_argument(
         "--source-video",
         type=Path,
-        default=cwd / "vbPracticeFilm" / "3672TrackingCropped.mp4",
-        help="Source video file (for width/height when converting normalized coords)",
+        default=None,
+        help="Source video file (prompts for one under media_pipe_project/ if omitted)",
+    )
+    parser.add_argument(
+        "--video-id",
+        type=str,
+        default=None,
+        help="video_id used in landmarks / ground_truth tables (defaults to the source filename)",
     )
     parser.add_argument(
         "--output-csv",
         type=Path,
-        default=cwd / "evaluation" / "run_scores_3672.csv",
-        help="Where to write the ranking CSV",
+        default=None,
+        help="Where to write the ranking CSV (defaults to evaluation/run_scores_<video-id without extension>.csv)",
     )
     args = parser.parse_args()
-    evaluate_video(args.video_id, args.source_video, args.output_csv)
+
+    source_video = args.source_video or prompt_for_video(PROJECT_ROOT, action="evaluate")
+    if not source_video.is_absolute():
+        source_video = (PROJECT_ROOT / source_video).resolve()
+    else:
+        source_video = source_video.resolve()
+
+    video_id = args.video_id or source_video.name
+    _preflight_evaluation(video_id, source_video)
+
+    output_csv = args.output_csv or cwd / "evaluation" / f"run_scores_{Path(video_id).stem}.csv"
+    evaluate_video(video_id, source_video, output_csv)
 
 
 if __name__ == "__main__":
