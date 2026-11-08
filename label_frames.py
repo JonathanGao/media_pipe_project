@@ -20,10 +20,11 @@ import argparse
 from pathlib import Path
 
 import cv2
-from mediapipe.tasks.python.vision import PoseLandmark
-
 from sqlManager import deleteGroundTruthFrame, ensure_tables, upsertGroundTruthJoint
-from utils import LABEL_JOINTS, PROJECT_ROOT, prompt_for_video
+from utils import PROJECT_ROOT, get_model_settings, prompt_for_video
+
+model_settings = get_model_settings()
+LABEL_JOINTS = model_settings.label_joints
 
 cwd = Path.cwd()
 
@@ -55,10 +56,7 @@ def _draw_overlay(state: FrameLabelState, width: int, height: int):
     for idx, (nx, ny) in state.labels.items():
         px, py = int(nx * width), int(ny * height)
         cv2.circle(canvas, (px, py), 6, (0, 255, 0), -1)
-        try:
-            name = PoseLandmark(idx).name
-        except ValueError:
-            name = str(idx)
+        name = model_settings.joint_name(idx)
         cv2.putText(canvas, name, (px + 8, py - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
 
     if state.joint_index < len(LABEL_JOINTS):

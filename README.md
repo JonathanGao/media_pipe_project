@@ -12,9 +12,8 @@ These names appear throughout this README. Each one is introduced here before an
 | Options variables (`options1`, `options2`, …) | Top-level variables in `main.py`. Each one is a MediaPipe options object that picks the model file (full / lite / holistic) and confidence settings for a run. Pass one of them as the options argument to `processVideo`. |
 | `analyze_timestamps` | Optional argument to `processVideo`. When set, only frames inside the given time window(s) are analyzed, drawn, and written to the output. Values are in **milliseconds**. When omitted (`None`), the whole video is processed. |
 | `video_id` | The source video's filename, e.g. `3672TrackingCropped.mp4`. The same string is stored on every `runIds`, `landmarks`, and `ground_truth` row for that video, so evaluation can match them. |
-| `MAIN_JOINTS` | Set in `utils.py` of body joints drawn and saved by `processVideo` (23 of MediaPipe's 33). Eyes, ears, and mouth points are left out. |
-| `LABEL_JOINTS` | Ordered list in `utils.py` of the 12 core joints clicked in `label_frames.py` (shoulders through ankles). |
-| `MAIN_CONNECTIONS` | Skeleton edges in `utils.py` that only link joints in `MAIN_JOINTS` (used when drawing). |
+| `ModelSettings` | One object's worth of joint rules for a pose model, defined in `utils.py`. `MEDIAPIPE_SETTINGS` is the MediaPipe layout: which joints are saved, which joints you click, how the skeleton is drawn, and which joints form the torso for scoring. |
+| `ACTIVE_MODEL` | Which layout the scripts use. It is `"mediapipe"` today. `get_model_settings()` returns that object. A future model (for example YOLO) would be another `ModelSettings` chosen here. |
 | Settings tag | A compact, underscore-joined summary of *how* a run was configured. Built by `_build_run_tag` in `utils.py`. Full explanation in the next subsection. |
 | Ground truth (GT) | Joint positions you click by hand in `label_frames.py`. Evaluation compares each run's landmarks against these clicks. |
 
@@ -261,7 +260,7 @@ Each call to `processVideo` in `main.py` inserts one row into this table before 
 
 `processVideo` writes these rows while it loops over the video. For every analyzed frame where MediaPipe finds a pose, it saves one row per joint, per detected person. Frames outside `analyze_timestamps` (when that argument was set) are skipped, and so are frames with no pose detected.
 
-Only the joints in `MAIN_JOINTS` are saved (see Key terms: 23 of MediaPipe's 33). The eye, ear, and mouth points (indices 1–10) are not stored.
+Only the joints in `MEDIAPIPE_SETTINGS.saved_joints` are saved (23 of MediaPipe's 33). The eye, ear, and mouth points (indices 1–10) are not stored.
 
 | Column | Meaning |
 | --- | --- |

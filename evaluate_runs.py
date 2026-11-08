@@ -19,14 +19,9 @@ from pathlib import Path
 import cv2
 import pandas as pd
 from sqlManager import ensure_tables, loadGroundTruth, loadLandmarksForRun, loadRunsForVideo
-from utils import (
-    LEFT_HIP,
-    LEFT_SHOULDER,
-    PROJECT_ROOT,
-    RIGHT_HIP,
-    RIGHT_SHOULDER,
-    prompt_for_video,
-)
+from utils import PROJECT_ROOT, get_model_settings, prompt_for_video
+
+model_settings = get_model_settings()
 
 cwd = Path.cwd()
 
@@ -57,13 +52,18 @@ def _pixel_distance(ax: float, ay: float, bx: float, by: float, width: int, heig
 
 def _torso_length_px(gt_by_idx: dict[int, tuple[float, float]], width: int, height: int) -> float | None:
     """Shoulder midpoint → hip midpoint distance in pixels from GT, if available."""
-    needed = (LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_HIP, RIGHT_HIP)
+    needed = (
+        model_settings.left_shoulder,
+        model_settings.right_shoulder,
+        model_settings.left_hip,
+        model_settings.right_hip,
+    )
     if not all(idx in gt_by_idx for idx in needed):
         return None
-    ls = gt_by_idx[LEFT_SHOULDER]
-    rs = gt_by_idx[RIGHT_SHOULDER]
-    lh = gt_by_idx[LEFT_HIP]
-    rh = gt_by_idx[RIGHT_HIP]
+    ls = gt_by_idx[model_settings.left_shoulder]
+    rs = gt_by_idx[model_settings.right_shoulder]
+    lh = gt_by_idx[model_settings.left_hip]
+    rh = gt_by_idx[model_settings.right_hip]
     shoulder_mid = ((ls[0] + rs[0]) / 2.0, (ls[1] + rs[1]) / 2.0)
     hip_mid = ((lh[0] + rh[0]) / 2.0, (lh[1] + rh[1]) / 2.0)
     length = _pixel_distance(shoulder_mid[0], shoulder_mid[1], hip_mid[0], hip_mid[1], width, height)

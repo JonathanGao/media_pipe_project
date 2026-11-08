@@ -8,14 +8,15 @@ import cv2
 
 from sqlManager import recordSampleFrameLandmarks, recordAndReturnRunId, _connect, ensure_tables
 from utils import (
-    MAIN_CONNECTIONS,
-    MAIN_JOINTS,
+    get_model_settings,
     _normalize_analyze_timestamps,
     _timestamp_should_be_analyzed,
     _build_run_tag,
     _collect_run_settings,
     _with_run_settings_in_path,
 )
+
+model_settings = get_model_settings()
 
 # Define paths that will remain constant
 cwd = Path.cwd()
@@ -194,7 +195,7 @@ def processVideo(
 
                         for personId, person in enumerate(result.pose_landmarks):
                             for idx, landmark in enumerate(person):
-                                if idx in MAIN_JOINTS:
+                                if idx in model_settings.saved_joints:
                                     landmark.visibility = 1.0
                                     landmark.presence = 1.0
                                     recordSampleFrameLandmarks(cursor, idx, runId, landmark, videoPath, personId, frameNumber, frame_timestamp_ms)
@@ -205,7 +206,7 @@ def processVideo(
                             drawing_utils.draw_landmarks(
                                 frame,
                                 person,
-                                MAIN_CONNECTIONS,
+                                model_settings.skeleton_connections,
                                 landmark_drawing_spec=drawing_styles.get_default_pose_landmarks_style(),
                             )
 

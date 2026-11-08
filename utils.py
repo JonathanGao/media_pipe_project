@@ -4,62 +4,109 @@ import enum
 
 from mediapipe.tasks.python.vision import PoseLandmark, PoseLandmarksConnections
 
-# Joints drawn and saved by processVideo (23 of MediaPipe's 33).
-# Eyes, ears, and mouth (indices 1–10) are left out.
-MAIN_JOINTS = {
-    PoseLandmark.LEFT_SHOULDER,
-    PoseLandmark.RIGHT_SHOULDER,
-    PoseLandmark.LEFT_ELBOW,
-    PoseLandmark.RIGHT_ELBOW,
-    PoseLandmark.LEFT_WRIST,
-    PoseLandmark.RIGHT_WRIST,
-    PoseLandmark.LEFT_HIP,
-    PoseLandmark.RIGHT_HIP,
-    PoseLandmark.LEFT_KNEE,
-    PoseLandmark.RIGHT_KNEE,
-    PoseLandmark.LEFT_ANKLE,
-    PoseLandmark.RIGHT_ANKLE,
-    PoseLandmark.LEFT_HEEL,
-    PoseLandmark.RIGHT_HEEL,
-    PoseLandmark.LEFT_FOOT_INDEX,
-    PoseLandmark.RIGHT_FOOT_INDEX,
-    PoseLandmark.NOSE,
-    PoseLandmark.LEFT_INDEX,
-    PoseLandmark.RIGHT_INDEX,
-    PoseLandmark.LEFT_THUMB,
-    PoseLandmark.RIGHT_THUMB,
-    PoseLandmark.LEFT_PINKY,
-    PoseLandmark.RIGHT_PINKY,
+
+@dataclasses.dataclass(frozen=True)
+class ModelSettings:
+    """Joint layout for one pose model.
+
+    Scripts should read the active object from get_model_settings() instead of
+    hard-coding MediaPipe joint numbers. A future YOLO layout can be another
+    ModelSettings and selected by changing ACTIVE_MODEL.
+    """
+
+    name: str
+    # Joints processVideo draws and saves. Membership is checked with the joint index.
+    saved_joints: frozenset
+    # Edges passed to the drawing helper. MediaPipe connection objects for now.
+    skeleton_connections: tuple
+    # Joints label_frames.py asks you to click, in order.
+    label_joints: tuple
+    left_shoulder: int
+    right_shoulder: int
+    left_hip: int
+    right_hip: int
+
+    def joint_name(self, idx: int) -> str:
+        for joint in (*self.label_joints, *self.saved_joints):
+            if int(joint) == int(idx):
+                return getattr(joint, "name", str(idx))
+        return str(idx)
+
+
+def _mediapipe_settings() -> ModelSettings:
+    # 23 of MediaPipe's 33 joints. Eyes, ears, and mouth (indices 1–10) are left out.
+    saved = frozenset({
+        PoseLandmark.LEFT_SHOULDER,
+        PoseLandmark.RIGHT_SHOULDER,
+        PoseLandmark.LEFT_ELBOW,
+        PoseLandmark.RIGHT_ELBOW,
+        PoseLandmark.LEFT_WRIST,
+        PoseLandmark.RIGHT_WRIST,
+        PoseLandmark.LEFT_HIP,
+        PoseLandmark.RIGHT_HIP,
+        PoseLandmark.LEFT_KNEE,
+        PoseLandmark.RIGHT_KNEE,
+        PoseLandmark.LEFT_ANKLE,
+        PoseLandmark.RIGHT_ANKLE,
+        PoseLandmark.LEFT_HEEL,
+        PoseLandmark.RIGHT_HEEL,
+        PoseLandmark.LEFT_FOOT_INDEX,
+        PoseLandmark.RIGHT_FOOT_INDEX,
+        PoseLandmark.NOSE,
+        PoseLandmark.LEFT_INDEX,
+        PoseLandmark.RIGHT_INDEX,
+        PoseLandmark.LEFT_THUMB,
+        PoseLandmark.RIGHT_THUMB,
+        PoseLandmark.LEFT_PINKY,
+        PoseLandmark.RIGHT_PINKY,
+    })
+    connections = tuple(
+        connection
+        for connection in PoseLandmarksConnections.POSE_LANDMARKS
+        if connection.start in saved and connection.end in saved
+    )
+    label_joints = (
+        PoseLandmark.LEFT_SHOULDER,
+        PoseLandmark.RIGHT_SHOULDER,
+        PoseLandmark.LEFT_ELBOW,
+        PoseLandmark.RIGHT_ELBOW,
+        PoseLandmark.LEFT_WRIST,
+        PoseLandmark.RIGHT_WRIST,
+        PoseLandmark.LEFT_HIP,
+        PoseLandmark.RIGHT_HIP,
+        PoseLandmark.LEFT_KNEE,
+        PoseLandmark.RIGHT_KNEE,
+        PoseLandmark.LEFT_ANKLE,
+        PoseLandmark.RIGHT_ANKLE,
+    )
+    return ModelSettings(
+        name="mediapipe",
+        saved_joints=saved,
+        skeleton_connections=connections,
+        label_joints=label_joints,
+        left_shoulder=int(PoseLandmark.LEFT_SHOULDER),
+        right_shoulder=int(PoseLandmark.RIGHT_SHOULDER),
+        left_hip=int(PoseLandmark.LEFT_HIP),
+        right_hip=int(PoseLandmark.RIGHT_HIP),
+    )
+
+
+MEDIAPIPE_SETTINGS = _mediapipe_settings()
+
+# Which joint layout the scripts use. Change this when another model is added.
+ACTIVE_MODEL = "mediapipe"
+MODEL_SETTINGS = {
+    "mediapipe": MEDIAPIPE_SETTINGS,
 }
 
-# Skeleton edges that only connect joints in MAIN_JOINTS.
-MAIN_CONNECTIONS = [
-    connection
-    for connection in PoseLandmarksConnections.POSE_LANDMARKS
-    if connection.start in MAIN_JOINTS and connection.end in MAIN_JOINTS
-]
 
-# Core body joints clicked in label_frames.py (ordered prompt list).
-LABEL_JOINTS = [
-    PoseLandmark.LEFT_SHOULDER,
-    PoseLandmark.RIGHT_SHOULDER,
-    PoseLandmark.LEFT_ELBOW,
-    PoseLandmark.RIGHT_ELBOW,
-    PoseLandmark.LEFT_WRIST,
-    PoseLandmark.RIGHT_WRIST,
-    PoseLandmark.LEFT_HIP,
-    PoseLandmark.RIGHT_HIP,
-    PoseLandmark.LEFT_KNEE,
-    PoseLandmark.RIGHT_KNEE,
-    PoseLandmark.LEFT_ANKLE,
-    PoseLandmark.RIGHT_ANKLE,
-]
-
-# Torso joints used by evaluate_runs.py to measure torso length for PCK thresholds.
-LEFT_SHOULDER = int(PoseLandmark.LEFT_SHOULDER)
-RIGHT_SHOULDER = int(PoseLandmark.RIGHT_SHOULDER)
-LEFT_HIP = int(PoseLandmark.LEFT_HIP)
-RIGHT_HIP = int(PoseLandmark.RIGHT_HIP)
+def get_model_settings(name: str | None = None) -> ModelSettings:
+    key = ACTIVE_MODEL if name is None else name
+    try:
+        return MODEL_SETTINGS[key]
+    except KeyError:
+        known = ", ".join(sorted(MODEL_SETTINGS))
+        raise SystemExit(f"Unknown model settings {key!r}. Known: {known}") from None
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
