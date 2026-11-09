@@ -117,6 +117,22 @@ film3672TrackingCroppedOutputPath = outputVideoPath / film3672TrackingCroppedVid
 film3677CroppedVideoName = "IMG_3677Cropped.mp4"
 film3677CroppedOutputPath = outputVideoPath / film3677CroppedVideoName.replace(".mp4", "_output.mp4")
 
+# Crops from track_and_crop.py live under vbPracticeFilm/tracked/.
+# Replace the player slug with the name you typed when selecting (sanitized).
+trackedVideoPath = filmVideoPath / "tracked"
+filmTrackedExampleVideoName = "3672Tracking_Alex.mp4"
+filmTrackedExampleOutputPath = outputVideoPath / filmTrackedExampleVideoName.replace(
+    ".mp4", "_output.mp4"
+)
+# Example (after track_and_crop.py):
+# processVideo(
+#     filmTrackedExampleVideoName,
+#     filmTrackedExampleOutputPath,
+#     poseLandmarker,
+#     options5,
+#     trackedVideoPath,
+# )
+
 # Landmarks are committed to the database once every this many frames.
 COMMIT_EVERY_N_FRAMES = 300
 

@@ -221,6 +221,71 @@ def _format_confidence(value):
     return f"{float(value):.2f}".replace(".", "p")
 
 
+def sanitize_filename_component(text, *, max_len: int | None = None) -> str:
+    """Make one filename piece safe: keep letters/digits, turn everything else into `_`.
+
+    Used for player names, options labels, run-tag pieces, and any other stem segment.
+    Returns "" if nothing usable remains after cleaning.
+    Pass max_len (e.g. 40) for user-entered names; leave None for model/options tags.
+    """
+    if text is None:
+        return ""
+    cleaned = []
+    prev_underscore = False
+    for char in str(text).strip():
+        # Keep letters, digits, and hyphens (hyphens appear in analyze_timestamps
+        # tags like ts57000-90000 and match the pre-sanitizer filename style).
+        if char.isalnum() or char == "-":
+            cleaned.append(char)
+            prev_underscore = False
+        else:
+            if not prev_underscore:
+                cleaned.append("_")
+                prev_underscore = True
+    slug = "".join(cleaned).strip("_")
+    if max_len is not None and max_len > 0:
+        slug = slug[:max_len].rstrip("_")
+    return slug
+
+
+def join_filename_stem(*parts, max_len: int | None = None) -> str:
+    """Sanitize each part and join with `_` (same style as pose output / run tags)."""
+    pieces = []
+    for part in parts:
+        slug = sanitize_filename_component(part, max_len=max_len)
+        if slug:
+            pieces.append(slug)
+    return "_".join(pieces)
+
+
+def build_media_filename(*parts, suffix: str = ".mp4", max_len: int | None = None) -> str:
+    """Join sanitized stem parts and add a file suffix (default `.mp4`)."""
+    stem = join_filename_stem(*parts, max_len=max_len)
+    if not stem:
+        raise ValueError("Cannot build a media filename from empty parts")
+    if not suffix.startswith("."):
+        suffix = f".{suffix}"
+    return f"{stem}{suffix}"
+
+
+def unique_filename_component(text, used: set[str], *, max_len: int = 40) -> str:
+    """Sanitize `text` and ensure it is not already in `used` (appends _2, _3, ...)."""
+    base = sanitize_filename_component(text, max_len=max_len)
+    if not base:
+        return ""
+    candidate = base
+    n = 2
+    while candidate.lower() in {item.lower() for item in used}:
+        suffix = str(n)
+        trimmed = sanitize_filename_component(
+            base, max_len=max(1, max_len - len(suffix) - 1)
+        )
+        candidate = join_filename_stem(trimmed, suffix) or f"{base}_{suffix}"
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
 def _build_run_tag(landmarkerModelChosen, landmarkerOptions, analyze_timestamps=None):
     """Build a filesystem-safe tag describing model + key settings for this run."""
     model_name = landmarkerModelChosen.__name__
@@ -249,7 +314,7 @@ def _build_run_tag(landmarkerModelChosen, landmarkerOptions, analyze_timestamps=
             range_bits = [f"{start}-{end}" for start, end in ranges]
             parts.append("ts" + "_".join(range_bits))
 
-    return "_".join(parts)
+    return join_filename_stem(*parts)
 
 
 def _collect_run_settings(landmarkerModelChosen, landmarkerOptions, analyze_timestamps=None):
@@ -279,6 +344,8 @@ def _with_run_settings_in_path(
 
     optionsName goes right after the video name, e.g.
     3672TrackingCropped_output.mp4 -> 3672TrackingCropped_options3_output_<run tag>.mp4
+
+    All stem pieces go through sanitize_filename_component / join_filename_stem.
     """
     outputPath = Path(outputPath)
     run_tag = _build_run_tag(landmarkerModelChosen, landmarkerOptions, analyze_timestamps)
@@ -286,7 +353,16 @@ def _with_run_settings_in_path(
     if optionsName:
         videoStem = Path(videoName).stem if videoName else None
         if videoStem and stem.startswith(videoStem):
-            stem = f"{videoStem}_{optionsName}{stem[len(videoStem):]}"
+            remainder = stem[len(videoStem):].lstrip("_")  # usually "output"
+            if remainder:
+                stem = join_filename_stem(videoStem, optionsName, remainder)
+            else:
+                stem = join_filename_stem(videoStem, optionsName)
         else:
-            stem = f"{stem}_{optionsName}"
-    return outputPath.with_name(f"{stem}_{run_tag}{outputPath.suffix}")
+            stem = join_filename_stem(stem, optionsName)
+    else:
+        stem = join_filename_stem(stem)
+    # stem and run_tag are already sanitized joins; concatenate without re-truncating.
+    final_stem = f"{stem}_{run_tag}" if stem else run_tag
+    suffix = outputPath.suffix if outputPath.suffix.startswith(".") else f".{outputPath.suffix}"
+    return outputPath.with_name(f"{final_stem}{suffix}")

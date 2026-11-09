@@ -1,0 +1,23 @@
+# BoT-SORT extends ByteTrack-style motion/IoU association with camera-motion
+# compensation and appearance embeddings. Keep this file in the project so
+# tracking behavior does not change when Ultralytics updates its defaults.
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.25
+
+# Keep lost identities available long enough for ReID to reconnect a player.
+# This is 2 seconds at 60 FPS and 4 seconds at 30 FPS.
+track_buffer: 120
+match_thresh: 0.8
+fuse_score: True
+
+# Useful for handheld/panning sports footage.
+gmc_method: sparseOptFlow
+
+# Appearance matching with a dedicated person ReID encoder. It is downloaded
+# automatically by Ultralytics on the first run.
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: True
+model: yolo26n-reid.onnx

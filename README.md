@@ -15,7 +15,21 @@ These names appear throughout this README. Each one is introduced here before an
 | `ModelSettings` | One object's worth of joint rules for a pose model, defined in `utils.py`. `MEDIAPIPE_SETTINGS` is the MediaPipe layout: which joints are saved, which joints you click, how the skeleton is drawn, and which joints form the torso for scoring. |
 | `ACTIVE_MODEL` | Which layout the scripts use. It is `"mediapipe"` today. `get_model_settings()` returns that object. A future model (for example YOLO) would be another `ModelSettings` chosen here. |
 | Settings tag | A compact, underscore-joined summary of *how* a run was configured. Built by `_build_run_tag` in `utils.py`. Full explanation in the next subsection. |
+| Filename helpers | Shared naming in `utils.py`: `sanitize_filename_component`, `join_filename_stem`, `build_media_filename`, `unique_filename_component`. Pose output names and tracked player crops both use these. |
 | Ground truth (GT) | Joint positions you click by hand in `label_frames.py`. Evaluation compares each run's landmarks against these clicks. |
+
+### Filename helpers
+
+Every filesystem stem piece (player names, options labels, model tags) goes through the same rules in `utils.py`:
+
+| Helper | Role |
+| --- | --- |
+| `sanitize_filename_component` | Keep letters, digits, and hyphens (so tags like `ts57000-90000` stay unchanged); turn every other character into `_`; collapse repeats; strip edge `_`. Optional `max_len` (player names use 40). |
+| `join_filename_stem` | Sanitize each piece and join with `_`. |
+| `build_media_filename` | `join_filename_stem` plus a suffix such as `.mp4`. |
+| `unique_filename_component` | Like sanitize, but appends `_2`, `_3`, … if that slug is already used. |
+
+`_build_run_tag` and `_with_run_settings_in_path` (used when `processVideo` writes under `outputVids/`) build their stems with these helpers. `track_and_crop.py` uses the same helpers for its source, timeframe, enrollment, missing-behavior, and player-name segments.
 
 ### Settings tag
 
@@ -128,6 +142,72 @@ These appear only when that option exists on the chosen model, or when `analyze_
 | `ts1000-1000_5000-5000` | Multiple analyzed times / windows from `analyze_timestamps` |
 
 If `analyze_timestamps` is omitted, there is no `ts...` segment and the whole video is processed.
+
+## Track → crop → pose
+
+Use this when a full practice clip has several people and you want MediaPipe to see **one player per video** (`num_poses=1`).
+
+1. **Track and crop** (YOLOv8 person detection + BoT-SORT with a dedicated ReID encoder). No full-frame tracking video is saved—only the selected-player crops:
+
+```bash
+python3 track_and_crop.py
+```
+
+- Pick a source video, then optionally enter start and end times. Times accept seconds (`90`) or clock format (`1:30`).
+- Choose how long the initial, trusted appearance profile is enrolled: selected frame, first second, first three seconds, until first loss, or all four as separate comparison runs.
+- Choose whether uncertain frames are black (`black`) or continue showing the last crop location (`hold`).
+- In the selection window, use `a` / `d` or left / right to move one frame; use `w` / `s` or up / down to jump one second. Changing frames clears current clicks.
+- Click one or more person boxes and press Enter.
+- Type a name for each player before tracking runs. Names are sanitized with the shared filename helpers (unsafe characters become `_`; duplicates get `_2`, …).
+
+The selected player's initial appearance profile is frozen after enrollment. Later detections are compared with that frozen profile; they are not added to it. This prevents an incorrect switch from teaching the tracker that the wrong person is the target.
+
+### `track_and_crop.py` terminal-output key
+
+- `Froze Alex's initial appearance profile (4 sample(s), first 1 second)` — enrollment is complete. Those samples are now the permanent identity reference for this run.
+- `ReID reconnected Alex: id1 -> id12 (initial-profile similarity 0.62)` — yes, this is a switch from one BoT-SORT ID to another. The new ID passed the frozen-profile confidence and ambiguity checks. It does not prove the switch is correct, so review the resulting crop.
+- `frame 500: Alex->id12` — the periodic status line says ID 12 was confidently accepted on that frame.
+- `frame 500: Alex->id12 (missing 37f)` — no current detection confidently matches Alex. `37f` is the number of frames since the last accepted match. The output is black or holds the previous crop according to the startup choice.
+- `Warning: never matched a BoT-SORT id for: Alex` — the clicked box could not be associated with an initial track.
+- `Bound Alex to track id 12` — the last stored ID when processing ended. This is not a guarantee that every frame was matched.
+- `QFontDatabase: Cannot find font directory ...` — an OpenCV/Qt font warning; it does not indicate a tracking failure.
+
+### Tracked-crop filename key
+
+Tracked crops are written under `vbPracticeFilm/tracked/`:
+
+```text
+{source}_{optional timeframe}_{enrollment}_{missing behavior}_{player}.mp4
+```
+
+Example:
+
+```text
+TheSpikeTORQVB_0s-10s_enroll_1s_black_Alex.mp4
+```
+
+- `TheSpikeTORQVB` — source-video stem.
+- `0s-10s` — optional requested timeframe; omitted for the whole video.
+- `enroll_frame`, `enroll_1s`, `enroll_3s`, or `enroll_until_lost` — trusted appearance-enrollment policy.
+- `black` or `hold` — output behavior while no identity is confidently accepted.
+- `Alex` — sanitized player name.
+
+Choosing “all four” writes four files, one for each enrollment policy, and processes the video four times. A tracked filename becomes the `video_id` used by later labeling and evaluation.
+
+2. **Pose** — point `processVideo` at a crop with `options4` or `options5` (`num_poses=1`). [`main.py`](main.py) already has example constants `trackedVideoPath`, `filmTrackedExampleVideoName`, and `filmTrackedExampleOutputPath` (change the player slug to match the name you typed).
+
+```python
+processVideo(
+    filmTrackedExampleVideoName,
+    filmTrackedExampleOutputPath,
+    poseLandmarker,
+    options5,
+    trackedVideoPath,
+)
+```
+
+The drawn output under `outputVids/` still follows the usual  
+`{video}_{options}_output_{settings_tag}.mp4` pattern, with every segment sanitized by the same helpers.
 
 ## Accuracy evaluation (3672)
 

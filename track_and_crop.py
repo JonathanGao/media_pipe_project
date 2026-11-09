@@ -1,0 +1,985 @@
+"""Click-select and name players, track with YOLOv8 + BoT-SORT ReID, write padded crops.
+
+Does not save a full-frame tracking overlay. Only the final crop clips are written
+under vbPracticeFilm/tracked/ for use as processVideo inputs.
+
+After the video is chosen, you can limit tracking to a start and end time.
+Press Enter at both prompts to use the whole video. In the selection window,
+a/d or the left and right arrow keys step one frame, and w/s or the up and down arrow keys jump one second.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+from utils import (
+    PROJECT_ROOT,
+    build_media_filename,
+    prompt_for_video,
+    sanitize_filename_component,
+    unique_filename_component,
+)
+
+YOLO_DETECT_WEIGHTS = "yolov8n.pt"
+TRACKER_CONFIG = PROJECT_ROOT / "botsort_reid.yaml"
+PERSON_CLASS_ID = 0
+REID_RECONNECT_SIMILARITY = 0.45
+REID_AMBIGUITY_MARGIN = 0.03
+APPEARANCE_SAMPLE_INTERVAL = 15
+BBOX_PAD = 0.30
+EMA_ALPHA = 0.35
+OUTPUT_SIZE = (480, 640)  # width, height of the canvas; the crop is fitted inside it
+TRACKED_DIR = PROJECT_ROOT / "vbPracticeFilm" / "tracked"
+# ASCII only. OpenCV's Qt backend looks this name up with QLatin1String,
+# so a non-Latin-1 character makes setMouseCallback fail.
+WINDOW_NAME = "track_and_crop"
+# Full key codes from waitKeyEx. Checked before the low byte, because the
+# low byte of an X11 left arrow is the same as 'q'.
+_KEY_LEFT = {65361, 16777234, 2424832}
+_KEY_RIGHT = {65363, 16777236, 2555904}
+_KEY_UP = {65362, 16777235}
+_KEY_DOWN = {65364, 16777237}
+_KEY_ENTER = {13, 10, 16777220, 16777221}
+
+ENROLLMENT_POLICIES = {
+    "selected_frame": ("selected frame only", "enroll_frame"),
+    "first_second": ("first 1 second", "enroll_1s"),
+    "first_three_seconds": ("first 3 seconds", "enroll_3s"),
+    "until_first_loss": ("until the initial track is first lost", "enroll_until_lost"),
+}
+
+
+@dataclass
+class Selection:
+    box: tuple[float, float, float, float]  # x1, y1, x2, y2
+    player_slug: str
+    track_id: int | None = None
+    # Retained for the whole run, even after BoT-SORT deletes a stale track.
+    appearance_bank: list[np.ndarray] = field(default_factory=list, repr=False)
+    last_appearance_frame: int = 0
+    last_seen_frame: int | None = None
+    original_track_id: int | None = None
+    enrollment_started: bool = False
+    enrollment_complete: bool = False
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0 else 0.0
+
+
+def _clamp_box(
+    x1: float, y1: float, x2: float, y2: float, width: int, height: int
+) -> tuple[int, int, int, int]:
+    x1_i = int(max(0, min(width - 1, round(x1))))
+    y1_i = int(max(0, min(height - 1, round(y1))))
+    x2_i = int(max(0, min(width, round(x2))))
+    y2_i = int(max(0, min(height, round(y2))))
+    if x2_i <= x1_i:
+        x2_i = min(width, x1_i + 1)
+    if y2_i <= y1_i:
+        y2_i = min(height, y1_i + 1)
+    return x1_i, y1_i, x2_i, y2_i
+
+
+def _pad_box(
+    box: tuple[float, float, float, float], width: int, height: int, pad: float = BBOX_PAD
+) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    bw, bh = (x2 - x1) * (1.0 + pad), (y2 - y1) * (1.0 + pad)
+    return _clamp_box(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0, width, height)
+
+
+def _letterbox(crop: np.ndarray, size: tuple[int, int] = OUTPUT_SIZE) -> np.ndarray:
+    """Scale `crop` uniformly so it fits inside `size`, centered on black."""
+    canvas_w, canvas_h = size
+    canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+    crop_h, crop_w = crop.shape[:2]
+    if crop_w <= 0 or crop_h <= 0:
+        return canvas
+    scale = min(canvas_w / crop_w, canvas_h / crop_h)
+    fitted_w = max(1, min(canvas_w, int(round(crop_w * scale))))
+    fitted_h = max(1, min(canvas_h, int(round(crop_h * scale))))
+    fitted = cv2.resize(crop, (fitted_w, fitted_h), interpolation=cv2.INTER_LINEAR)
+    x = (canvas_w - fitted_w) // 2
+    y = (canvas_h - fitted_h) // 2
+    canvas[y : y + fitted_h, x : x + fitted_w] = fitted
+    return canvas
+
+
+def _ema_box(
+    prev: tuple[float, float, float, float] | None,
+    new: tuple[float, float, float, float],
+    alpha: float = EMA_ALPHA,
+) -> tuple[float, float, float, float]:
+    if prev is None:
+        return new
+    return tuple(alpha * n + (1.0 - alpha) * p for p, n in zip(prev, new))
+
+
+def _parse_clock(text: str) -> float:
+    """Seconds from `90`, `90.5`, `1:30`, `1:30.5`, or `1:02:15`."""
+    parts = text.strip().split(":")
+    if not parts or len(parts) > 3:
+        raise ValueError(text)
+    try:
+        values = [float(part) for part in parts]
+    except ValueError:
+        raise ValueError(text) from None
+    if any(value < 0 for value in values):
+        raise ValueError(text)
+    if len(values) == 1:
+        return values[0]
+    seconds = values[-1]
+    minutes = values[-2]
+    if minutes >= 60 or seconds >= 60:
+        raise ValueError(text)
+    total = minutes * 60 + seconds
+    if len(values) == 3:
+        total += values[0] * 3600
+    return total
+
+
+def _format_clock(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    millis = total_ms % 1000
+    total_s = total_ms // 1000
+    secs = total_s % 60
+    minutes = (total_s // 60) % 60
+    hours = total_s // 3600
+    if hours:
+        text = f"{hours}:{minutes:02d}:{secs:02d}"
+    else:
+        text = f"{minutes}:{secs:02d}"
+    if millis:
+        text += f".{millis:03d}".rstrip("0")
+    return text
+
+
+def _time_slug(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    millis = total_ms % 1000
+    total_s = total_ms // 1000
+    secs = total_s % 60
+    minutes = (total_s // 60) % 60
+    hours = total_s // 3600
+    parts = []
+    if hours:
+        parts.append(f"{hours}h")
+    if hours or minutes:
+        parts.append(f"{minutes}m")
+    piece = f"{secs}s"
+    if millis:
+        piece += f"{millis:03d}".rstrip("0")
+    parts.append(piece)
+    return "".join(parts)
+
+
+def _read_video_info(video_path: Path) -> tuple[float, int, int, int, float | None]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Could not open input video: {video_path}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    duration = frame_count / fps if frame_count > 0 and fps > 0 else None
+    return fps, width, height, frame_count, duration
+
+
+def _prompt_time_range(duration_sec: float | None) -> tuple[float, float]:
+    """Ask for a clip window in seconds. Blank answers use the whole video."""
+    if duration_sec is None:
+        print("Video length: unknown")
+        end_hint = "end of video"
+    else:
+        print(f"Video length: {_format_clock(duration_sec)} ({duration_sec:.1f} s)")
+        end_hint = _format_clock(duration_sec)
+    print("Clip to track. Press Enter at both prompts to use the whole video.")
+    print("Times can be seconds (90) or clock time (1:30, 1:02:15).")
+
+    while True:
+        try:
+            start_raw = input("Start time [0]: ").strip()
+            end_raw = input(f"End time [{end_hint}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nTime range cancelled.") from None
+
+        try:
+            start = 0.0 if not start_raw else _parse_clock(start_raw)
+            if not end_raw:
+                if duration_sec is None:
+                    return start, float("inf")
+                end = duration_sec
+            else:
+                end = _parse_clock(end_raw)
+        except ValueError:
+            print("  Could not read that time. Use seconds (90) or clock time (1:30).")
+            continue
+
+        if duration_sec is not None and start >= duration_sec:
+            print(f"  Start is past the end of the video ({_format_clock(duration_sec)}).")
+            continue
+        if duration_sec is not None and end > duration_sec + 0.05:
+            print(f"  End is past the video; using {_format_clock(duration_sec)}.")
+            end = duration_sec
+        if end <= start:
+            print("  End must be after the start.")
+            continue
+        return start, end
+
+
+def _prompt_identity_options() -> tuple[list[str], str]:
+    print("\nInitial appearance enrollment:")
+    policy_keys = list(ENROLLMENT_POLICIES)
+    for number, key in enumerate(policy_keys, start=1):
+        print(f"  {number}. {ENROLLMENT_POLICIES[key][0]}")
+    print("  5. all four (writes four comparison videos)")
+    while True:
+        try:
+            raw = input("Choose enrollment option [2]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nIdentity options cancelled.") from None
+        if not raw:
+            raw = "2"
+        if raw in {"1", "2", "3", "4"}:
+            policies = [policy_keys[int(raw) - 1]]
+            break
+        if raw == "5":
+            policies = policy_keys
+            break
+        print("  Choose 1, 2, 3, 4, or 5.")
+
+    print("\nWhile the selected player is not confidently identified:")
+    print("  1. write black frames")
+    print("  2. keep showing the last crop location")
+    while True:
+        try:
+            raw = input("Choose missing-player output [1]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nIdentity options cancelled.") from None
+        if not raw:
+            raw = "1"
+        if raw == "1":
+            return policies, "black"
+        if raw == "2":
+            return policies, "last_crop"
+        print("  Choose 1 or 2.")
+
+
+def _frame_bounds(
+    fps: float, frame_count: int, start_sec: float, end_sec: float
+) -> tuple[int, int | None]:
+    """Inclusive 1-based frame numbers whose timestamps fall in [start_sec, end_sec]."""
+    start_frame = int(start_sec * fps) + 1
+    if end_sec == float("inf"):
+        end_frame = frame_count if frame_count > 0 else None
+    else:
+        end_frame = int(end_sec * fps) + 1
+    if frame_count > 0:
+        start_frame = min(max(1, start_frame), frame_count)
+        if end_frame is None:
+            end_frame = frame_count
+        else:
+            end_frame = min(max(start_frame, end_frame), frame_count)
+    return start_frame, end_frame
+
+
+def _seek_to_frame(cap: cv2.VideoCapture, start_frame: int) -> None:
+    """Position `cap` so the next read is the 1-based `start_frame`."""
+    if start_frame <= 1:
+        return
+    target = start_frame - 1
+    cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+    if int(cap.get(cv2.CAP_PROP_POS_FRAMES)) == target:
+        return
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    for _ in range(target):
+        if not cap.grab():
+            break
+
+
+def _detect_people(model: YOLO, frame: np.ndarray) -> list[tuple[float, float, float, float]]:
+    results = model.predict(frame, classes=[PERSON_CLASS_ID], verbose=False)
+    boxes = []
+    result = results[0]
+    if result.boxes is None:
+        return boxes
+    for box in result.boxes.xyxy.cpu().numpy():
+        boxes.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+    return boxes
+
+
+def _selection_delta(key: int, fps: float) -> int | None:
+    """How many frames a selection-window key moves, or None if it is not a move key."""
+    second = max(1, int(round(fps)))
+    if key in _KEY_LEFT:
+        return -1
+    if key in _KEY_RIGHT:
+        return 1
+    if key in _KEY_UP:
+        return -second
+    if key in _KEY_DOWN:
+        return second
+    low = key & 0xFF
+    if low in (ord("a"), ord(",")):
+        return -1
+    if low in (ord("d"), ord(".")):
+        return 1
+    # This Qt build reports letter keys as lowercase, so the 1-second jump
+    # cannot be Shift+A / Shift+D.
+    if low in (ord("w"), ord("[")):
+        return -second
+    if low in (ord("s"), ord("]")):
+        return second
+    return None
+
+
+def _draw_selection(
+    frame: np.ndarray,
+    boxes: list[tuple[float, float, float, float]],
+    selected: set[int],
+    header: str,
+) -> np.ndarray:
+    canvas = frame.copy()
+    for index, (x1, y1, x2, y2) in enumerate(boxes):
+        color = (0, 220, 0) if index in selected else (0, 165, 255)
+        thickness = 3 if index in selected else 2
+        cv2.rectangle(canvas, (int(x1), int(y1)), (int(x2), int(y2)), color, thickness)
+        label = f"#{index + 1}" + (" SELECTED" if index in selected else "")
+        cv2.putText(
+            canvas,
+            label,
+            (int(x1), max(20, int(y1) - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+    lines = [
+        header,
+        "a/d frame | w/s 1s | click toggle | Enter confirm | c clear | q quit",
+    ]
+    y = 8
+    for line in lines:
+        (text_width, text_height), _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        cv2.rectangle(canvas, (8, y), (16 + text_width, y + text_height + 10), (0, 0, 0), -1)
+        cv2.putText(
+            canvas,
+            line,
+            (12, y + text_height + 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        y += text_height + 14
+    return canvas
+
+
+class _ClipFrames:
+    """Read 1-based frames, decoding forward in order and seeking otherwise."""
+
+    def __init__(self, cap: cv2.VideoCapture, start_frame: int, end_frame: int | None):
+        self.cap = cap
+        self.start_frame = start_frame
+        self.end_frame = end_frame
+        self.pos: int | None = None
+
+    def get(self, frame_index: int) -> np.ndarray | None:
+        if frame_index < self.start_frame:
+            return None
+        if self.end_frame is not None and frame_index > self.end_frame:
+            return None
+        if self.pos is None or frame_index != self.pos + 1:
+            _seek_to_frame(self.cap, frame_index)
+        ok, frame = self.cap.read()
+        if not ok:
+            self.pos = None
+            return None
+        self.pos = frame_index
+        return frame
+
+
+def _browse_and_select(
+    model: YOLO,
+    video_path: Path,
+    start_frame: int,
+    end_frame: int | None,
+    fps: float,
+) -> tuple[list[tuple[float, float, float, float]], int]:
+    """Show the clip and return the clicked boxes plus the frame they came from."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Could not open input video: {video_path}")
+    reader = _ClipFrames(cap, start_frame, end_frame)
+    cache: dict[int, tuple[np.ndarray, list[tuple[float, float, float, float]]]] = {}
+    state: dict = {"boxes": [], "selected": set()}
+
+    def on_mouse(event, x, y, _flags, _param):
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        selected: set[int] = state["selected"]
+        for index, (x1, y1, x2, y2) in enumerate(state["boxes"]):
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                if index in selected:
+                    selected.remove(index)
+                else:
+                    selected.add(index)
+                break
+
+    def load(frame_index: int):
+        cached = cache.get(frame_index)
+        if cached is not None:
+            return cached
+        frame = reader.get(frame_index)
+        if frame is None:
+            return None
+        boxes = _detect_people(model, frame)
+        cache[frame_index] = (frame, boxes)
+        if len(cache) > 40:
+            cache.pop(next(iter(cache)))
+        return cache[frame_index]
+
+    print("Selection window: a/d or left/right moves one frame, w/s or up/down moves one second.")
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(WINDOW_NAME, on_mouse)
+
+    frame_index = start_frame
+    shown: int | None = None
+    view = None
+    try:
+        while True:
+            if shown != frame_index:
+                loaded = load(frame_index)
+                if loaded is None:
+                    print("End of clip.")
+                    frame_index = shown if shown is not None else start_frame
+                    if shown is None:
+                        raise RuntimeError(f"Could not read frame {start_frame} of {video_path.name}")
+                    continue
+                if state["selected"]:
+                    print("Frame changed; selection cleared.")
+                    state["selected"].clear()
+                view, state["boxes"] = loaded
+                shown = frame_index
+
+            clock = _format_clock((shown - 1) / fps) if fps > 0 else "?"
+            people = len(state["boxes"])
+            header = f"frame {shown}  {clock}  {people} people  {len(state['selected'])} selected"
+            canvas = _draw_selection(view, state["boxes"], state["selected"], header)
+            cv2.imshow(WINDOW_NAME, canvas)
+            key = cv2.waitKeyEx(30)
+            if key == -1:
+                continue
+
+            delta = _selection_delta(key, fps)
+            if delta is not None:
+                target = frame_index + delta
+                if target < start_frame:
+                    if frame_index == start_frame:
+                        print("Start of clip.")
+                    target = start_frame
+                elif end_frame is not None and target > end_frame:
+                    if frame_index == end_frame:
+                        print("End of clip.")
+                    target = end_frame
+                frame_index = target
+                continue
+
+            low = key & 0xFF
+            if key in _KEY_ENTER or low in (13, 10):
+                if state["selected"]:
+                    break
+                print("Select at least one person box before confirming.")
+            elif low in (ord("c"), ord("C")):
+                state["selected"].clear()
+            elif low in (ord("q"), ord("Q"), 27):
+                raise SystemExit("Selection cancelled.")
+    finally:
+        cv2.destroyWindow(WINDOW_NAME)
+        cap.release()
+
+    if shown is None:
+        raise RuntimeError(f"Could not read frame {start_frame} of {video_path.name}")
+    boxes = state["boxes"]
+    chosen = [boxes[i] for i in sorted(state["selected"])]
+    return chosen, shown
+
+
+
+def _prompt_player_names(count: int) -> list[str]:
+    used: set[str] = set()
+    slugs: list[str] = []
+    for index in range(count):
+        while True:
+            try:
+                raw = input(f"Name for selected player {index + 1}/{count}: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                raise SystemExit("\nNaming cancelled.") from None
+            slug = unique_filename_component(raw, used, max_len=40)
+            if slug:
+                print(f"  -> filename piece: {slug}")
+                slugs.append(slug)
+                break
+            print("  Name is empty or only unsafe characters. Try again.")
+    return slugs
+
+
+def _xyxy_from_result(result) -> list[tuple[int, tuple[float, float, float, float]]]:
+    """Return (track_id, box) pairs from one Ultralytics result."""
+    pairs = []
+    if result.boxes is None or result.boxes.id is None:
+        return pairs
+    xyxy = result.boxes.xyxy.cpu().numpy()
+    ids = result.boxes.id.cpu().numpy().astype(int)
+    for track_id, box in zip(ids, xyxy):
+        pairs.append(
+            (int(track_id), (float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+        )
+    return pairs
+
+
+def _bind_track_ids(
+    selections: list[Selection], tracked_boxes: list[tuple[int, tuple[float, float, float, float]]]
+) -> None:
+    """Assign unset selections to highest-IoU track ids (each id used once)."""
+    unmatched = [sel for sel in selections if sel.track_id is None]
+    if not unmatched or not tracked_boxes:
+        return
+
+    used_ids: set[int] = {sel.track_id for sel in selections if sel.track_id is not None}
+    candidates = []
+    for sel_index, sel in enumerate(unmatched):
+        for track_id, box in tracked_boxes:
+            if track_id in used_ids:
+                continue
+            candidates.append((_box_iou(sel.box, box), sel_index, track_id))
+    candidates.sort(reverse=True)
+
+    claimed_sel: set[int] = set()
+    for iou, sel_index, track_id in candidates:
+        if iou < 0.1:
+            break
+        if sel_index in claimed_sel or track_id in used_ids:
+            continue
+        unmatched[sel_index].track_id = track_id
+        used_ids.add(track_id)
+        claimed_sel.add(sel_index)
+
+
+def _normalized_feature(feature) -> np.ndarray | None:
+    if feature is None:
+        return None
+    vector = np.asarray(feature, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if norm <= 1e-8:
+        return None
+    return vector / norm
+
+
+def _tracker_reid_features(model: YOLO) -> dict[int, np.ndarray]:
+    """Return normalized appearance features for currently active BoT-SORT IDs."""
+    predictor = getattr(model, "predictor", None)
+    trackers = getattr(predictor, "trackers", None)
+    if not trackers:
+        return {}
+    tracker = trackers[0]
+    active: dict[int, np.ndarray] = {}
+    for track in getattr(tracker, "tracked_stracks", ()):
+        feature = _normalized_feature(getattr(track, "smooth_feat", None))
+        if feature is not None:
+            active[int(track.track_id)] = feature
+    return active
+
+
+def _remember_appearance(sel: Selection, feature: np.ndarray, frame_number: int) -> None:
+    """Add a diverse sample during the trusted initial enrollment window."""
+    if (
+        sel.appearance_bank
+        and frame_number - sel.last_appearance_frame < APPEARANCE_SAMPLE_INTERVAL
+    ):
+        return
+    # Avoid filling the bank with nearly identical consecutive samples.
+    if sel.appearance_bank:
+        best_similarity = max(float(np.dot(saved, feature)) for saved in sel.appearance_bank)
+        if best_similarity >= 0.98:
+            sel.last_appearance_frame = frame_number
+            return
+    sel.appearance_bank.append(feature.copy())
+    sel.last_appearance_frame = frame_number
+
+
+def _appearance_similarity(sel: Selection, feature: np.ndarray) -> float:
+    """Score a feature against the frozen profile using its best few views."""
+    if not sel.appearance_bank:
+        return -1.0
+    scores = sorted(
+        (float(np.dot(saved, feature)) for saved in sel.appearance_bank),
+        reverse=True,
+    )
+    top_count = min(3, len(scores))
+    return float(np.mean(scores[:top_count]))
+
+
+def _update_enrollment(
+    sel: Selection,
+    feature: np.ndarray | None,
+    visible: bool,
+    frame_number: int,
+    bind_frame: int,
+    fps: float,
+    policy: str,
+) -> None:
+    """Build once from the initial correct track, then permanently freeze it."""
+    if sel.original_track_id is None and sel.track_id is not None:
+        sel.original_track_id = sel.track_id
+    if sel.enrollment_complete or sel.original_track_id is None:
+        return
+
+    if not visible or feature is None:
+        if sel.enrollment_started:
+            sel.enrollment_complete = True
+            print(
+                f"  Froze {sel.player_slug}'s initial appearance profile at first loss "
+                f"({len(sel.appearance_bank)} sample(s))"
+            )
+        return
+
+    sel.enrollment_started = True
+    _remember_appearance(sel, feature, frame_number)
+    elapsed_frames = frame_number - bind_frame
+    limits = {
+        "selected_frame": 0,
+        "first_second": max(0, int(round(fps)) - 1),
+        "first_three_seconds": max(0, int(round(3 * fps)) - 1),
+    }
+    limit = limits.get(policy)
+    if limit is not None and elapsed_frames >= limit:
+        sel.enrollment_complete = True
+        print(
+            f"  Froze {sel.player_slug}'s initial appearance profile "
+            f"({len(sel.appearance_bank)} sample(s), {ENROLLMENT_POLICIES[policy][0]})"
+        )
+
+
+def _match_frozen_identities(
+    selections: list[Selection],
+    active_features: dict[int, np.ndarray],
+) -> dict[int, tuple[int, float]]:
+    """Match active IDs to frozen profiles, rejecting weak or ambiguous matches."""
+    candidates: list[tuple[float, int, int]] = []
+    for sel_index, sel in enumerate(selections):
+        if not sel.enrollment_complete or not sel.appearance_bank:
+            continue
+        scores = []
+        for track_id, feature in active_features.items():
+            scores.append((_appearance_similarity(sel, feature), track_id))
+        scores.sort(reverse=True)
+        if not scores or scores[0][0] < REID_RECONNECT_SIMILARITY:
+            continue
+        if len(scores) > 1 and scores[0][0] - scores[1][0] < REID_AMBIGUITY_MARGIN:
+            continue
+        candidates.append((scores[0][0], sel_index, scores[0][1]))
+    candidates.sort(reverse=True)
+
+    matches: dict[int, tuple[int, float]] = {}
+    used_ids: set[int] = set()
+    for similarity, sel_index, track_id in candidates:
+        if sel_index in matches or track_id in used_ids:
+            continue
+        matches[sel_index] = (track_id, similarity)
+        used_ids.add(track_id)
+    return matches
+
+
+def _write_crops(
+    video_path: Path,
+    selections: list[Selection],
+    model: YOLO,
+    start_frame: int = 1,
+    end_frame: int | None = None,
+    time_slug: str | None = None,
+    bind_frame: int = 1,
+    enrollment_policy: str = "first_second",
+    missing_output: str = "black",
+) -> list[Path]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Could not open input video: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    source_stem = sanitize_filename_component(video_path.stem) or "video"
+    _seek_to_frame(cap, start_frame)
+
+    TRACKED_DIR.mkdir(parents=True, exist_ok=True)
+    writers: dict[str, cv2.VideoWriter] = {}
+    output_paths: dict[str, Path] = {}
+    last_smooth: dict[str, tuple[float, float, float, float] | None] = {}
+    last_crop_box: dict[str, tuple[int, int, int, int] | None] = {}
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    name_parts = [source_stem]
+    if time_slug:
+        name_parts.append(time_slug)
+    name_parts.extend(
+        (
+            ENROLLMENT_POLICIES[enrollment_policy][1],
+            "black" if missing_output == "black" else "hold",
+        )
+    )
+    for sel in selections:
+        filename = build_media_filename(*name_parts, sel.player_slug)
+        out_path = TRACKED_DIR / filename
+        output_paths[sel.player_slug] = out_path
+        writers[sel.player_slug] = cv2.VideoWriter(
+            str(out_path), fourcc, fps, OUTPUT_SIZE
+        )
+        last_smooth[sel.player_slug] = None
+        last_crop_box[sel.player_slug] = None
+
+    # Boxes were clicked on bind_frame. Matching them earlier can lock onto
+    # whoever happens to stand there. A later click only matches for about a
+    # second, while those boxes still overlap the person.
+    bind_until = None if bind_frame <= start_frame else bind_frame + max(1, int(round(fps)))
+
+    frame_number = start_frame - 1
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame_number += 1
+        if end_frame is not None and frame_number > end_frame:
+            break
+
+        results = model.track(
+            frame,
+            persist=True,
+            tracker=str(TRACKER_CONFIG),
+            classes=[PERSON_CLASS_ID],
+            verbose=False,
+        )
+        tracked = _xyxy_from_result(results[0])
+        id_to_box = {track_id: box for track_id, box in tracked}
+        active_features = _tracker_reid_features(model)
+        in_bind_window = frame_number >= bind_frame and (
+            bind_until is None or frame_number <= bind_until
+        )
+        if in_bind_window and any(sel.track_id is None for sel in selections):
+            _bind_track_ids(selections, tracked)
+
+        trusted_on_freeze: dict[int, int] = {}
+        for sel_index, sel in enumerate(selections):
+            if sel.original_track_id is None and sel.track_id is not None:
+                sel.original_track_id = sel.track_id
+            original_id = sel.original_track_id
+            original_visible = original_id is not None and original_id in id_to_box
+            feature = active_features.get(original_id) if original_id is not None else None
+            was_complete = sel.enrollment_complete
+            _update_enrollment(
+                sel,
+                feature,
+                original_visible,
+                frame_number,
+                bind_frame,
+                fps,
+                enrollment_policy,
+            )
+            if not was_complete and sel.enrollment_complete and original_visible:
+                trusted_on_freeze[sel_index] = original_id
+
+        identity_matches = _match_frozen_identities(selections, active_features)
+
+        for sel_index, sel in enumerate(selections):
+            slug = sel.player_slug
+            writer = writers[slug]
+            previous_id = sel.track_id
+            if sel.enrollment_complete:
+                match = identity_matches.get(sel_index)
+                accepted_id = match[0] if match is not None else None
+                similarity = match[1] if match is not None else None
+                if sel_index in trusted_on_freeze:
+                    accepted_id = trusted_on_freeze[sel_index]
+                    similarity = 1.0
+            else:
+                accepted_id = (
+                    sel.track_id
+                    if sel.track_id is not None and sel.track_id in id_to_box
+                    else None
+                )
+                similarity = None
+
+            if accepted_id is not None and accepted_id != previous_id:
+                print(
+                    f"  ReID reconnected {sel.player_slug}: "
+                    f"id{previous_id} -> id{accepted_id} "
+                    f"(initial-profile similarity {similarity:.2f})"
+                )
+                sel.track_id = accepted_id
+                # Do not interpolate from the stale pre-disappearance location.
+                last_smooth[slug] = None
+                last_crop_box[slug] = None
+            box = id_to_box.get(accepted_id) if accepted_id is not None else None
+            if box is not None:
+                sel.last_seen_frame = frame_number
+                smoothed = _ema_box(last_smooth[slug], box)
+                last_smooth[slug] = smoothed
+                crop_box = _pad_box(smoothed, width, height)
+                last_crop_box[slug] = crop_box
+            else:
+                crop_box = (
+                    last_crop_box[slug] if missing_output == "last_crop" else None
+                )
+
+            if crop_box is None:
+                # No box yet for this player; write a black frame to keep timelines aligned.
+                writer.write(np.zeros((OUTPUT_SIZE[1], OUTPUT_SIZE[0], 3), dtype=np.uint8))
+                continue
+
+            x1, y1, x2, y2 = crop_box
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0:
+                writer.write(np.zeros((OUTPUT_SIZE[1], OUTPUT_SIZE[0], 3), dtype=np.uint8))
+                continue
+            writer.write(_letterbox(crop))
+
+        if frame_number % 100 == 0:
+            bound = ", ".join(
+                (
+                    f"{sel.player_slug}->id{sel.track_id}"
+                    if sel.track_id is not None and sel.last_seen_frame == frame_number
+                    else (
+                        f"{sel.player_slug}->id{sel.track_id} "
+                        f"(missing {frame_number - sel.last_seen_frame}f)"
+                        if sel.track_id is not None and sel.last_seen_frame is not None
+                        else f"{sel.player_slug}->?"
+                    )
+                )
+                for sel in selections
+            )
+            print(f"  frame {frame_number}: {bound}")
+
+    cap.release()
+    for writer in writers.values():
+        writer.release()
+
+    unbound = [sel.player_slug for sel in selections if sel.track_id is None]
+    if unbound:
+        print(
+            "Warning: never matched a BoT-SORT id for: "
+            + ", ".join(unbound)
+            + ". Crops may be empty/black."
+        )
+    else:
+        for sel in selections:
+            print(f"Bound {sel.player_slug} to track id {sel.track_id}")
+
+    return [output_paths[sel.player_slug] for sel in selections]
+
+
+def main() -> None:
+    video_path = prompt_for_video(action="track and crop")
+    fps, _width, _height, frame_count, duration = _read_video_info(video_path)
+    start_sec, end_sec = _prompt_time_range(duration)
+    whole_video = start_sec <= 0 and (
+        end_sec == float("inf") or (duration is not None and end_sec >= duration)
+    )
+    if whole_video:
+        start_frame, end_frame = 1, None
+        time_slug = None
+    else:
+        start_frame, end_frame = _frame_bounds(fps, frame_count, start_sec, end_sec)
+        if end_sec == float("inf"):
+            time_slug = f"from{_time_slug(start_sec)}"
+        else:
+            time_slug = f"{_time_slug(start_sec)}-{_time_slug(end_sec)}"
+    if whole_video:
+        print("Tracking the whole video.")
+    else:
+        end_label = "end" if end_sec == float("inf") else _format_clock(end_sec)
+        print(
+            f"Tracking {_format_clock(start_sec)}-{end_label} "
+            f"(frames {start_frame}-{end_frame if end_frame is not None else 'end'})"
+        )
+    enrollment_policies, missing_output = _prompt_identity_options()
+
+    print(f"\nLoading detector {YOLO_DETECT_WEIGHTS} ...")
+    model = YOLO(YOLO_DETECT_WEIGHTS)
+
+    print("Opening the selection window ...")
+    selected_boxes, selection_frame = _browse_and_select(
+        model, video_path, start_frame, end_frame, fps
+    )
+    print(
+        f"Selected {len(selected_boxes)} player(s) on frame {selection_frame}. "
+        "Name them before tracking starts."
+    )
+    if selection_frame > start_frame:
+        print(
+            f"Tracking still starts at frame {start_frame}. "
+            f"Frames before {selection_frame} stay black, then the chosen people lock in."
+        )
+    slugs = _prompt_player_names(len(selected_boxes))
+
+    outputs: list[Path] = []
+    for run_number, policy in enumerate(enrollment_policies, start=1):
+        selections = [
+            Selection(box=box, player_slug=slug)
+            for box, slug in zip(selected_boxes, slugs)
+        ]
+        label = ENROLLMENT_POLICIES[policy][0]
+        if len(enrollment_policies) > 1:
+            print(
+                f"\nTracking comparison {run_number}/{len(enrollment_policies)}: {label}"
+            )
+        else:
+            print(f"\nTracking with appearance enrollment from the {label}.")
+        print("Writing crops (no full-frame tracking video) ...")
+        # Each policy gets a fresh model so BoT-SORT state starts identically.
+        track_model = YOLO(YOLO_DETECT_WEIGHTS)
+        outputs.extend(
+            _write_crops(
+                video_path,
+                selections,
+                track_model,
+                start_frame,
+                end_frame,
+                time_slug,
+                selection_frame,
+                policy,
+                missing_output,
+            )
+        )
+
+    print("\nWrote crop clips:")
+    for path in outputs:
+        print(f"  {path}")
+    print(
+        "\nNext: point main.py processVideo at one of these filenames with "
+        "options4/options5 (num_poses=1), using directory vbPracticeFilm/tracked/."
+    )
+
+
+if __name__ == "__main__":
+    main()
