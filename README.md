@@ -1,6 +1,6 @@
 # media_pipe_project
 
-Pose landmark processing with MediaPipe. Processed videos are saved under `outputVids/`. Landmark data and ground-truth labels are stored in `databases/sampleLandmarks.db`.
+Pose landmark processing with MediaPipe. Processed videos are saved under `outputVids/`. Landmark data, ground-truth labels, and pose speed-benchmark rows are stored in `databases/sampleLandmarks.db`.
 
 ## Key terms
 
@@ -11,7 +11,7 @@ These names appear throughout this README. Each one is introduced here before an
 | `processVideo` | The main function in `main.py` that opens a video, runs MediaPipe, draws the skeleton, writes an output video, and saves landmarks to the database. The last line of `main.py` calls it. |
 | Options variables (`options1`, `options2`, …) | Top-level variables in `main.py`. Each one is a MediaPipe options object that picks the model file (full / lite / holistic) and confidence settings for a run. Pass one of them as the options argument to `processVideo`. |
 | `analyze_timestamps` | Optional argument to `processVideo`. When set, only frames inside the given time window(s) are analyzed, drawn, and written to the output. Values are in **milliseconds**. When omitted (`None`), the whole video is processed. |
-| `video_id` | The source video's filename, e.g. `3672TrackingCropped.mp4`. The same string is stored on every `runIds`, `landmarks`, and `ground_truth` row for that video, so evaluation can match them. |
+| `video_id` | The source video's filename, e.g. `3672TrackingCropped.mp4`. The same string is stored on every `runIds`, `landmarks`, `ground_truth`, and `pose_speed_benchmarks` row for that video. |
 | `ModelSettings` | One object's worth of joint rules for a pose model, defined in `utils.py`. `MEDIAPIPE_SETTINGS` is the MediaPipe layout: which joints are saved, which joints you click, how the skeleton is drawn, and which joints form the torso for scoring. |
 | `ACTIVE_MODEL` | Which layout the scripts use. It is `"mediapipe"` today. `get_model_settings()` returns that object. A future model (for example YOLO) would be another `ModelSettings` chosen here. |
 | Settings tag | A compact, underscore-joined summary of *how* a run was configured. Built by `_build_run_tag` in `utils.py`. Full explanation in the next subsection. |
@@ -234,13 +234,32 @@ python3 plot_run_scores.py
 
 Turns every `evaluation/run_scores_*.csv` into a matching PNG in `evaluation/` (e.g. `run_scores_3672TrackingCropped.png`), with one bar per run for PCK, mean and median joint error, and detection and correct-person rate. Rank 1 is at the top. Pass specific CSV paths to plot only those, or `--show` to also open the chart in a window.
 
+## Pose speed benchmark (MediaPipe vs YOLOv8)
+
+`benchmark_pose_speed.py` times **inference only** for three models on the **same** decoded frames:
+
+1. MediaPipe Pose lite (`pose_landmarker_lite.task`, `num_poses=1`)
+2. MediaPipe Pose full (`pose_landmarker_full.task`, `num_poses=1`)
+3. YOLOv8n-pose (`yolov8n-pose.pt` via Ultralytics)
+
+It prints ms/frame and estimated FPS, then stores **one database row per model** in `pose_speed_benchmarks` (see Database below). Rows from the same script run share a `batch_id`. This is a **speed test only** — YOLO uses 17 COCO joints, not MediaPipe’s 33, so these numbers are not an accuracy or joint-layout comparison. It does not write pose landmarks or change `main.py`.
+
+```bash
+python3 benchmark_pose_speed.py
+```
+
+Pick a source video when prompted (same picker as labeling/evaluation). The first YOLO run downloads `yolov8n-pose.pt` into the project folder (ignored by git). A few overlay preview frames may be written under `outputVids/benchmark_previews/`.
+
+Requires `ultralytics` (and torch) from `requirements.txt`. On this WSL setup the YOLO row usually reports `device=cpu` unless CUDA is available inside the environment.
+
 ## Database (`databases/sampleLandmarks.db`)
 
-The SQLite database has three tables. All of them are created automatically by `ensure_tables()` in `sqlManager.py` the first time any script writes to the database, so you never need to create them by hand.
+The SQLite database has four tables. All of them are created automatically by `ensure_tables()` in `sqlManager.py` the first time any script writes to the database, so you never need to create them by hand.
 
 - `runIds`: one row per processing run (which video, which model setup).
 - `landmarks`: the joint positions MediaPipe predicted during each run.
 - `ground_truth`: the joint positions you clicked by hand in `label_frames.py`.
+- `pose_speed_benchmarks`: one row per model timed by `benchmark_pose_speed.py` (speed only; not used by evaluation).
 
 `evaluate_runs.py` compares `landmarks` against `ground_truth`, and uses `runIds` to label each run in the results.
 
@@ -289,3 +308,31 @@ A row is identified by `(run_id, person_id, frame_number, idx)`, so each joint c
 | `x`, `y` | Where you clicked, as a fraction of the frame width and height (same scale as `landmarks.x` and `landmarks.y`). |
 
 A row is identified by `(video_id, frame_number, idx)`, so there is at most one label per joint per frame.
+
+### `pose_speed_benchmarks`
+
+`benchmark_pose_speed.py` inserts these rows after it finishes timing. Each timed model in one script invocation gets its own row; they share a `batch_id` so you can compare them as a group. These rows are independent of `runIds` / `landmarks`.
+
+| Column | Meaning |
+| --- | --- |
+| `benchmark_id` | Unique number for the row, assigned automatically. |
+| `batch_id` | Groups every model timed in the same script run (e.g. lite, full, and YOLO all share one batch). |
+| `video_id` | Filename of the source video that was timed, e.g. `IMG_3677Cropped.mp4`. |
+| `model_name` | Which backend was timed, e.g. `mediapipe_pose_lite`, `mediapipe_pose_full`, `yolov8n-pose`. |
+| `device` | Where inference ran (`cpu` or `cuda`). |
+| `width`, `height` | Frame size used for the timed run. |
+| `frames_timed` | Frames included in the average (after discarding the warmup frames). |
+| `warmup_frames` | How many leading frames were skipped so load / first-frame cost does not dominate. |
+| `total_inference_ms` | Sum of per-frame inference times for the timed frames. |
+| `mean_ms_per_frame` | Average inference milliseconds per timed frame. |
+| `estimated_fps` | `1000 / mean_ms_per_frame`. |
+| `frames_with_detection` | Timed frames where at least one person was found (sanity check). |
+| `created_at` | When the row was inserted (UTC). |
+
+Example query:
+
+```sql
+SELECT batch_id, video_id, model_name, device, mean_ms_per_frame, estimated_fps, frames_timed
+FROM pose_speed_benchmarks
+ORDER BY batch_id DESC, mean_ms_per_frame;
+```

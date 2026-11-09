@@ -15,7 +15,7 @@ def _connect():
 
 
 def ensure_tables(conn=None):
-    """Create runIds, landmarks, and ground_truth tables if they do not exist."""
+    """Create runIds, landmarks, ground_truth, and pose_speed_benchmarks if needed."""
     owns_connection = conn is None
     if owns_connection:
         conn = _connect()
@@ -66,9 +66,86 @@ def ensure_tables(conn=None):
     )
     """)
 
+    # Speed tests only (benchmark_pose_speed.py). Separate from pose runIds/landmarks.
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS pose_speed_benchmarks (
+        benchmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id INTEGER NOT NULL,
+        video_id TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        device TEXT NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        frames_timed INTEGER NOT NULL,
+        warmup_frames INTEGER NOT NULL,
+        total_inference_ms REAL NOT NULL,
+        mean_ms_per_frame REAL NOT NULL,
+        estimated_fps REAL NOT NULL,
+        frames_with_detection INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
     conn.commit()
     if owns_connection:
         conn.close()
+
+
+def next_pose_speed_batch_id(cursor: sqlite3.Cursor) -> int:
+    """Return the next batch_id for a speed-benchmark script run."""
+    row = cursor.execute(
+        "SELECT COALESCE(MAX(batch_id), 0) + 1 FROM pose_speed_benchmarks"
+    ).fetchone()
+    return int(row[0])
+
+
+def record_pose_speed_benchmark(
+    cursor: sqlite3.Cursor,
+    *,
+    batch_id: int,
+    video_id: str,
+    model_name: str,
+    device: str,
+    width: int,
+    height: int,
+    frames_timed: int,
+    warmup_frames: int,
+    total_inference_ms: float,
+    mean_ms_per_frame: float,
+    estimated_fps: float,
+    frames_with_detection: int,
+) -> int:
+    """Insert one speed-benchmark row. Caller owns the connection and commits."""
+    cursor.execute(
+        """
+        INSERT INTO pose_speed_benchmarks (
+            batch_id, video_id, model_name, device, width, height,
+            frames_timed, warmup_frames, total_inference_ms, mean_ms_per_frame,
+            estimated_fps, frames_with_detection
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING benchmark_id
+        """,
+        (
+            batch_id,
+            video_id,
+            model_name,
+            device,
+            width,
+            height,
+            frames_timed,
+            warmup_frames,
+            total_inference_ms,
+            mean_ms_per_frame,
+            estimated_fps,
+            frames_with_detection,
+        ),
+    )
+    benchmark_id = cursor.fetchone()[0]
+    print(
+        f"Benchmark ID: {benchmark_id} (batch {batch_id}) "
+        f"inserted for video: {video_id} and model: {model_name}"
+    )
+    return benchmark_id
 
 
 def recordAndReturnRunId(cursor: sqlite3.Cursor, videoId: str, modelVersion: str, settings: dict | None = None):
