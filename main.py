@@ -124,6 +124,13 @@ filmTrackedExampleVideoName = "3672Tracking_Alex.mp4"
 filmTrackedExampleOutputPath = outputVideoPath / filmTrackedExampleVideoName.replace(
     ".mp4", "_output.mp4"
 )
+
+filmTracked3677VideoName = "IMG_3677_0s-1m30s_enroll_until_lost_hold_amaaru.mp4"
+filmTracked3677OutputPath = outputVideoPath / filmTracked3677VideoName.replace(".mp4", "_output.mp4")
+
+filmTrackedIndonesiaVideoName = "indonesia_volleyball_enroll_until_lost_hold_outside.mp4"
+filmTrackedIndonesiaOutputPath = outputVideoPath / filmTrackedIndonesiaVideoName.replace(".mp4", "_output.mp4")
+
 # Example (after track_and_crop.py):
 # processVideo(
 #     filmTrackedExampleVideoName,
@@ -255,4 +262,4 @@ def processVideo(
     print(f"Output video saved to {outputPath}")
     print("----------------------------------------------------")
 
-processVideo(film3677CroppedVideoName, film3677CroppedOutputPath, poseLandmarker, options5, filmVideoPath)
+processVideo(filmTrackedIndonesiaVideoName, filmTrackedIndonesiaOutputPath, poseLandmarker, options5, trackedVideoPath)

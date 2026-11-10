@@ -38,7 +38,7 @@ The settings tag answers: "which MediaPipe task, which weights file, and which c
 `processVideo` builds the tag once per run and uses it in three places:
 
 1. **Output filename** — appended after `_output_`, so two runs of the same clip with different settings don't overwrite each other.
-2. **`runIds.model_version`** — so evaluation charts can label each bar with the setup that produced it.
+2. `runIds.model_version` — so evaluation charts can label each bar with the setup that produced it.
 3. **Chart labels** — `plot_run_scores.py` reads `model_version` and shows it under `run {id}`.
 
 It is built by reading the landmarker class and the options object you passed in, then joining pieces with `_`:
@@ -165,7 +165,7 @@ The selected player's initial appearance profile is frozen after enrollment. Lat
 ### `track_and_crop.py` terminal-output key
 
 - `Froze Alex's initial appearance profile (4 sample(s), first 1 second)` — enrollment is complete. Those samples are now the permanent identity reference for this run.
-- `ReID reconnected Alex: id1 -> id12 (initial-profile similarity 0.62)` — yes, this is a switch from one BoT-SORT ID to another. The new ID passed the frozen-profile confidence and ambiguity checks. It does not prove the switch is correct, so review the resulting crop.
+- `ReID reconnected Alex: id1 -> id12 (initial-profile similarity 0.62)` — this is a switch from one BoT-SORT ID to another. The new ID passed the frozen-profile confidence and ambiguity checks. It does not prove the switch is correct, so review the resulting crop.
 - `frame 500: Alex->id12` — the periodic status line says ID 12 was confidently accepted on that frame.
 - `frame 500: Alex->id12 (missing 37f)` — no current detection confidently matches Alex. `37f` is the number of frames since the last accepted match. The output is black or holds the previous crop according to the startup choice.
 - `Warning: never matched a BoT-SORT id for: Alex` — the clicked box could not be associated with an initial track.
