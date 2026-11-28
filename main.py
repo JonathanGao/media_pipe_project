@@ -23,6 +23,7 @@ cwd = Path.cwd()
 holisticLandmarkerModelPath = cwd / "models" / "holistic_landmarker.task"
 PoseLandmarkerModelPath = cwd / "models" / "pose_landmarker_full.task"
 PoseLandmarkerLiteModelPath = cwd / "models" / "pose_landmarker_lite.task"
+PoseLandmarkerHeavyModelPath = cwd / "models" / "pose_landmarker_heavy.task"
 sampleVideoPath = cwd / "sampleVids"
 filmVideoPath = cwd / "vbPracticeFilm"
 outputVideoPath = cwd / "outputVids"
