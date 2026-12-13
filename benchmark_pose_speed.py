@@ -1,7 +1,7 @@
-"""Time MediaPipe Pose (lite + full) vs YOLOv8n-pose on the same video.
+"""Time MediaPipe Pose Lite, Full, and Heavy on the same video.
 
-Stores one row per model in pose_speed_benchmarks. This is a speed test only —
-YOLO's 17 COCO joints are not compared to MediaPipe accuracy or joint layout.
+Stores one row per model in pose_speed_benchmarks. This is a speed test only;
+accuracy is measured separately by evaluate_runs.py.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from mediapipe.tasks.python.vision import (
     drawing_styles,
     drawing_utils,
 )
-from ultralytics import YOLO
 
 from sqlManager import (
     _connect,
@@ -27,12 +26,9 @@ from sqlManager import (
     next_pose_speed_batch_id,
     record_pose_speed_benchmark,
 )
-from utils import prompt_for_video
+from utils import MODEL_PATHS, prompt_for_video
 
 cwd = Path.cwd()
-PoseLandmarkerModelPath = cwd / "models" / "pose_landmarker_full.task"
-PoseLandmarkerLiteModelPath = cwd / "models" / "pose_landmarker_lite.task"
-YOLO_POSE_WEIGHTS = "yolov8n-pose.pt"
 PREVIEW_DIR = cwd / "outputVids" / "benchmark_previews"
 WARMUP_FRAMES = 10
 PREVIEW_FRAME_LIMIT = 5
@@ -176,76 +172,6 @@ def _time_mediapipe(
         warmup_frames=WARMUP_FRAMES,
     )
 
-
-def _resolve_yolo_device() -> str:
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
-    return "cpu"
-
-
-def _yolo_has_person(result) -> bool:
-    if result.boxes is not None and len(result.boxes) > 0:
-        return True
-    if result.keypoints is None:
-        return False
-    xy = getattr(result.keypoints, "xy", None)
-    return xy is not None and len(xy) > 0
-
-
-def _time_yolo(
-    model_name: str,
-    frames: list[tuple[int, np.ndarray]],
-    width: int,
-    height: int,
-    video_stem: str,
-) -> SpeedResult:
-    device = _resolve_yolo_device()
-    model = YOLO(YOLO_POSE_WEIGHTS)
-
-    inference_ms_list: list[float] = []
-    frames_with_detection = 0
-    previews_saved = 0
-
-    for frame_index, (_timestamp_ms, frame) in enumerate(frames):
-        start = time.perf_counter()
-        results = model.predict(frame, device=device, verbose=False, max_det=1)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-
-        result = results[0]
-        has_person = _yolo_has_person(result)
-
-        if frame_index >= WARMUP_FRAMES:
-            inference_ms_list.append(elapsed_ms)
-            if has_person:
-                frames_with_detection += 1
-
-        if previews_saved < PREVIEW_FRAME_LIMIT and has_person:
-            preview = result.plot()
-            _save_preview(model_name, video_stem, frame_index + 1, preview)
-            previews_saved += 1
-
-    if not inference_ms_list:
-        raise RuntimeError(
-            f"{model_name}: video has {len(frames)} frames; need more than "
-            f"{WARMUP_FRAMES} warmup frames to time."
-        )
-
-    return _summarize(
-        model_name=model_name,
-        device=device,
-        width=width,
-        height=height,
-        inference_ms_list=inference_ms_list,
-        frames_with_detection=frames_with_detection,
-        warmup_frames=WARMUP_FRAMES,
-    )
-
-
 def _print_results(video_id: str, batch_id: int, results: list[SpeedResult]) -> None:
     print("\n--------------- Pose speed benchmark ---------------")
     print(f"Video: {video_id}")
@@ -274,41 +200,28 @@ def main() -> None:
     frames, width, height = _load_frames(video_path)
     print(f"Loaded {len(frames)} frames at {width}x{height}")
 
-    if not PoseLandmarkerLiteModelPath.is_file():
-        raise FileNotFoundError(f"Missing model: {PoseLandmarkerLiteModelPath}")
-    if not PoseLandmarkerModelPath.is_file():
-        raise FileNotFoundError(f"Missing model: {PoseLandmarkerModelPath}")
+    benchmark_models = (
+        ("mediapipe_pose_lite", MODEL_PATHS["PoseLandmarkerLiteModelPath"]),
+        ("mediapipe_pose_full", MODEL_PATHS["PoseLandmarkerModelPath"]),
+        ("mediapipe_pose_heavy", MODEL_PATHS["PoseLandmarkerHeavyModelPath"]),
+    )
+    for _model_name, model_path in benchmark_models:
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Missing model: {model_path}")
 
     results: list[SpeedResult] = []
-
-    print("\nTiming MediaPipe Pose lite ...")
-    results.append(
-        _time_mediapipe(
-            "mediapipe_pose_lite",
-            PoseLandmarkerLiteModelPath,
-            frames,
-            width,
-            height,
-            video_stem,
+    for model_name, model_path in benchmark_models:
+        print(f"\nTiming {model_name} ...")
+        results.append(
+            _time_mediapipe(
+                model_name,
+                model_path,
+                frames,
+                width,
+                height,
+                video_stem,
+            )
         )
-    )
-
-    print("Timing MediaPipe Pose full ...")
-    results.append(
-        _time_mediapipe(
-            "mediapipe_pose_full",
-            PoseLandmarkerModelPath,
-            frames,
-            width,
-            height,
-            video_stem,
-        )
-    )
-
-    print("Timing YOLOv8n-pose ...")
-    results.append(
-        _time_yolo("yolov8n-pose", frames, width, height, video_stem)
-    )
 
     conn = _connect()
     ensure_tables(conn)

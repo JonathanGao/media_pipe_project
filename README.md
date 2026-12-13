@@ -9,7 +9,8 @@ These names appear throughout this README. Each one is introduced here before an
 | Name | What it is |
 | --- | --- |
 | `processVideo` | The main function in `main.py` that opens a video, runs MediaPipe, draws the skeleton, writes an output video, and saves landmarks to the database. The last line of `main.py` calls it. |
-| Options variables (`options1`, `options2`, …) | Top-level variables in `main.py`. Each one is a MediaPipe options object that picks the model file (full / lite / holistic) and confidence settings for a run. Pass one of them as the options argument to `processVideo`. |
+| `MODEL_PATHS` | Dictionary in `utils.py` containing the paths to every `.task` model under `models/`, keyed by the former `main.py` variable names. Processing and benchmark scripts use this shared dictionary. |
+| Options variables (`options1`, `options2`, …) | Top-level variables in `main.py`. Each one is a MediaPipe options object that picks the model file (lite / full / heavy / holistic) and confidence settings for a run. Pass one of them as the options argument to `processVideo`. |
 | `analyze_timestamps` | Optional argument to `processVideo`. When set, only frames inside the given time window(s) are analyzed, drawn, and written to the output. Values are in **milliseconds**. When omitted (`None`), the whole video is processed. |
 | `video_id` | The source video's filename, e.g. `3672TrackingCropped.mp4`. The same string is stored on every `runIds`, `landmarks`, `ground_truth`, and `pose_speed_benchmarks` row for that video. |
 | `ModelSettings` | One object's worth of joint rules for a pose model, defined in `utils.py`. `MEDIAPIPE_SETTINGS` is the MediaPipe layout: which joints are saved, which joints you click, how the skeleton is drawn, and which joints form the torso for scoring. |
@@ -162,6 +163,35 @@ python3 track_and_crop.py
 
 The selected player's initial appearance profile is frozen after enrollment. Later detections are compared with that frozen profile; they are not added to it. This prevents an incorrect switch from teaching the tracker that the wrong person is the target.
 
+### What `botsort_reid.yaml` does
+
+`track_and_crop.py` passes [`botsort_reid.yaml`](botsort_reid.yaml) to
+Ultralytics on every `model.track(...)` call. The file pins the BoT-SORT
+configuration used to assign a persistent track ID to each detected person, so
+tracking behavior does not silently change when Ultralytics updates its default
+settings.
+
+- `tracker_type: botsort` selects BoT-SORT.
+- `track_high_thresh`, `track_low_thresh`, and `new_track_thresh` control which
+  detections can update an existing track or start a new one.
+- `track_buffer: 120` keeps a lost track available for 120 frames, giving the
+  tracker time to reconnect someone after a temporary obstruction or missed
+  detection.
+- `match_thresh` and `fuse_score` control detection-to-track association using
+  location, overlap, and detection confidence.
+- `gmc_method: sparseOptFlow` compensates for camera movement, which is useful
+  for handheld or panning volleyball footage.
+- `with_reid: True` enables appearance-based re-identification.
+  `yolo26n-reid.onnx` supplies the appearance embeddings and is downloaded by
+  Ultralytics on first use. `proximity_thresh` and `appearance_thresh` govern
+  when location and appearance are strong enough to associate identities.
+
+The YAML configures BoT-SORT itself. The additional
+`REID_RECONNECT_SIMILARITY`, `REID_AMBIGUITY_MARGIN`, and enrollment logic in
+`track_and_crop.py` form a second safeguard specifically for the player you
+clicked: they compare active BoT-SORT embeddings against that player's frozen
+initial profile before accepting a new track ID.
+
 ### `track_and_crop.py` terminal-output key
 
 - `Froze Alex's initial appearance profile (4 sample(s), first 1 second)` — enrollment is complete. Those samples are now the permanent identity reference for this run.
@@ -258,7 +288,10 @@ Default joints: shoulders, elbows, wrists, hips, knees, ankles (12). Coordinates
 
 ### 2. Process setups you want to compare
 
-Run `main.py` with each model/settings combo (different options variables) on that same video so landmarks are saved under the same `video_id`.
+Set the input constants in the final block of `main.py`, then run it. The
+`POSE_COMPARISON_OPTIONS` tuple processes Lite (`options4`), Full (`options5`),
+and Heavy (`options7`) with the same settings and saves each run under the same
+`video_id`.
 
 ### 3. Evaluate
 
@@ -314,23 +347,21 @@ python3 plot_run_scores.py
 
 Turns every `evaluation/run_scores_*.csv` into a matching PNG in `evaluation/` (e.g. `run_scores_3672TrackingCropped.png`), with one bar per run for PCK, mean and median joint error, and detection and correct-person rate. Rank 1 is at the top. Pass specific CSV paths to plot only those, or `--show` to also open the chart in a window.
 
-## Pose speed benchmark (MediaPipe vs YOLOv8)
+## Pose speed benchmark (Lite vs Full vs Heavy)
 
 `benchmark_pose_speed.py` times **inference only** for three models on the **same** decoded frames:
 
 1. MediaPipe Pose lite (`pose_landmarker_lite.task`, `num_poses=1`)
 2. MediaPipe Pose full (`pose_landmarker_full.task`, `num_poses=1`)
-3. YOLOv8n-pose (`yolov8n-pose.pt` via Ultralytics)
+3. MediaPipe Pose heavy (`pose_landmarker_heavy.task`, `num_poses=1`)
 
-It prints ms/frame and estimated FPS, then stores **one database row per model** in `pose_speed_benchmarks` (see Database below). Rows from the same script run share a `batch_id`. This is a **speed test only** — YOLO uses 17 COCO joints, not MediaPipe’s 33, so these numbers are not an accuracy or joint-layout comparison. It does not write pose landmarks or change `main.py`.
+It prints ms/frame and estimated FPS, then stores **one database row per model** in `pose_speed_benchmarks` (see Database below). Rows from the same script run share a `batch_id`. This is a **speed test only**; use `evaluate_runs.py` for accuracy. It does not write pose landmarks or change `main.py`.
 
 ```bash
 python3 benchmark_pose_speed.py
 ```
 
-Pick a source video when prompted (same picker as labeling/evaluation). The first YOLO run downloads `yolov8n-pose.pt` into the project folder (ignored by git). A few overlay preview frames may be written under `outputVids/benchmark_previews/`.
-
-Requires `ultralytics` (and torch) from `requirements.txt`. On this WSL setup the YOLO row usually reports `device=cpu` unless CUDA is available inside the environment.
+Pick a source video when prompted (same picker as labeling/evaluation). A few overlay preview frames may be written under `outputVids/benchmark_previews/`.
 
 ## Database (`databases/sampleLandmarks.db`)
 
@@ -396,9 +427,9 @@ A row is identified by `(video_id, frame_number, idx)`, so there is at most one 
 | Column | Meaning |
 | --- | --- |
 | `benchmark_id` | Unique number for the row, assigned automatically. |
-| `batch_id` | Groups every model timed in the same script run (e.g. lite, full, and YOLO all share one batch). |
+| `batch_id` | Groups every model timed in the same script run (lite, full, and heavy all share one batch). |
 | `video_id` | Filename of the source video that was timed, e.g. `IMG_3677Cropped.mp4`. |
-| `model_name` | Which backend was timed, e.g. `mediapipe_pose_lite`, `mediapipe_pose_full`, `yolov8n-pose`. |
+| `model_name` | Which model was timed: `mediapipe_pose_lite`, `mediapipe_pose_full`, or `mediapipe_pose_heavy`. |
 | `device` | Where inference ran (`cpu` or `cuda`). |
 | `width`, `height` | Frame size used for the timed run. |
 | `frames_timed` | Frames included in the average (after discarding the warmup frames). |

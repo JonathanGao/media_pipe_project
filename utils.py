@@ -109,6 +109,12 @@ def get_model_settings(name: str | None = None) -> ModelSettings:
         raise SystemExit(f"Unknown model settings {key!r}. Known: {known}") from None
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+MODEL_PATHS = {
+    "holisticLandmarkerModelPath": PROJECT_ROOT / "models" / "holistic_landmarker.task",
+    "PoseLandmarkerModelPath": PROJECT_ROOT / "models" / "pose_landmarker_full.task",
+    "PoseLandmarkerLiteModelPath": PROJECT_ROOT / "models" / "pose_landmarker_lite.task",
+    "PoseLandmarkerHeavyModelPath": PROJECT_ROOT / "models" / "pose_landmarker_heavy.task",
+}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 # Output videos have skeletons drawn on them; skip them in the video picker.
 EXCLUDED_VIDEO_DIRS = {".venv", ".git", "__pycache__", "outputVids"}

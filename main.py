@@ -8,6 +8,7 @@ import cv2
 
 from sqlManager import recordSampleFrameLandmarks, recordAndReturnRunId, _connect, ensure_tables
 from utils import (
+    MODEL_PATHS,
     get_model_settings,
     _normalize_analyze_timestamps,
     _timestamp_should_be_analyzed,
@@ -20,10 +21,6 @@ model_settings = get_model_settings()
 
 # Define paths that will remain constant
 cwd = Path.cwd()
-holisticLandmarkerModelPath = cwd / "models" / "holistic_landmarker.task"
-PoseLandmarkerModelPath = cwd / "models" / "pose_landmarker_full.task"
-PoseLandmarkerLiteModelPath = cwd / "models" / "pose_landmarker_lite.task"
-PoseLandmarkerHeavyModelPath = cwd / "models" / "pose_landmarker_heavy.task"
 sampleVideoPath = cwd / "sampleVids"
 filmVideoPath = cwd / "vbPracticeFilm"
 outputVideoPath = cwd / "outputVids"
@@ -41,7 +38,7 @@ poseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
 
 # Define options for the holistic landmarker.
 options1 = holisticLandmarkerOptions(
-    base_options=baseOptions(model_asset_path=str(holisticLandmarkerModelPath)),
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["holisticLandmarkerModelPath"])),
     running_mode=visionRunningMode.VIDEO,
     min_face_detection_confidence=0.7,
     min_pose_detection_confidence=0.7,
@@ -51,7 +48,7 @@ options1 = holisticLandmarkerOptions(
 
 # Define options for the pose landmarker.
 options2 = poseLandmarkerOptions(
-    base_options=baseOptions(model_asset_path=str(PoseLandmarkerModelPath)),
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["PoseLandmarkerModelPath"])),
     running_mode=visionRunningMode.VIDEO,
     num_poses=4,
     min_pose_detection_confidence=0.6,
@@ -60,7 +57,7 @@ options2 = poseLandmarkerOptions(
 )
 
 options3 = poseLandmarkerOptions(
-    base_options=baseOptions(model_asset_path=str(PoseLandmarkerLiteModelPath)),
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["PoseLandmarkerLiteModelPath"])),
     running_mode=visionRunningMode.VIDEO,
     num_poses=4,
     min_pose_detection_confidence=0.6,
@@ -69,7 +66,7 @@ options3 = poseLandmarkerOptions(
 )
 
 options4 = poseLandmarkerOptions(
-    base_options=baseOptions(model_asset_path=str(PoseLandmarkerLiteModelPath)),
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["PoseLandmarkerLiteModelPath"])),
     running_mode=visionRunningMode.VIDEO,
     num_poses=1,
     min_pose_detection_confidence=0.6,
@@ -78,13 +75,25 @@ options4 = poseLandmarkerOptions(
 )
 
 options5 = poseLandmarkerOptions(
-    base_options=baseOptions(model_asset_path=str(PoseLandmarkerModelPath)),
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["PoseLandmarkerModelPath"])),
     running_mode=visionRunningMode.VIDEO,
     num_poses=1,
     min_pose_detection_confidence=0.6,
     min_pose_presence_confidence=0.8,
     min_tracking_confidence=0.6,
 )
+
+options7 = poseLandmarkerOptions(
+    base_options=baseOptions(model_asset_path=str(MODEL_PATHS["PoseLandmarkerHeavyModelPath"])),
+    running_mode=visionRunningMode.VIDEO,
+    num_poses=1,
+    min_pose_detection_confidence=0.6,
+    min_pose_presence_confidence=0.8,
+    min_tracking_confidence=0.6,
+)
+
+# Same settings for a direct Lite vs Full vs Heavy accuracy comparison.
+POSE_COMPARISON_OPTIONS = (options4, options5, options7)
 
 # Define the different sample videos.
 sample1VideoName = "TheSpikeTORQVB.mp4"
@@ -263,4 +272,12 @@ def processVideo(
     print(f"Output video saved to {outputPath}")
     print("----------------------------------------------------")
 
-processVideo(filmTrackedIndonesiaVideoName, filmTrackedIndonesiaOutputPath, poseLandmarker, options5, trackedVideoPath)
+if __name__ == "__main__":
+    for comparison_options in POSE_COMPARISON_OPTIONS:
+        processVideo(
+            filmTrackedIndonesiaVideoName,
+            filmTrackedIndonesiaOutputPath,
+            poseLandmarker,
+            comparison_options,
+            trackedVideoPath,
+        )
