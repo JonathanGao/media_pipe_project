@@ -25,7 +25,8 @@ from utils import (
     unique_filename_component,
 )
 
-YOLO_DETECT_WEIGHTS = "yolov8n.pt"
+YOLO_DETECT_WEIGHTS = "yolo11s.pt"
+YOLO_IMGSZ = 1280
 TRACKER_CONFIG = PROJECT_ROOT / "botsort_reid.yaml"
 PERSON_CLASS_ID = 0
 REID_RECONNECT_SIMILARITY = 0.55
@@ -317,7 +318,7 @@ def _seek_to_frame(cap: cv2.VideoCapture, start_frame: int) -> None:
 
 
 def _detect_people(model: YOLO, frame: np.ndarray) -> list[tuple[float, float, float, float]]:
-    results = model.predict(frame, classes=[PERSON_CLASS_ID], verbose=False)
+    results = model.predict(frame, classes=[PERSON_CLASS_ID], verbose=False, imgsz=YOLO_IMGSZ)
     boxes = []
     result = results[0]
     if result.boxes is None:
@@ -779,6 +780,7 @@ def _write_crops(
             tracker=str(TRACKER_CONFIG),
             classes=[PERSON_CLASS_ID],
             verbose=False,
+            imgsz=YOLO_IMGSZ,
         )
         tracked = _xyxy_from_result(results[0])
         id_to_box = {track_id: box for track_id, box in tracked}
