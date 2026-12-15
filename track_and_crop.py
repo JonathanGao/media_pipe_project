@@ -750,8 +750,12 @@ def _write_crops(
             "black" if missing_output == "black" else "hold",
         )
     )
+    detector_tag = Path(YOLO_DETECT_WEIGHTS).stem
+    imgsz_tag = f"imgsz{YOLO_IMGSZ}"
     for sel in selections:
-        filename = build_media_filename(*name_parts, sel.player_slug)
+        filename = build_media_filename(
+            *name_parts, sel.player_slug, detector_tag, imgsz_tag
+        )
         out_path = TRACKED_DIR / filename
         output_paths[sel.player_slug] = out_path
         writers[sel.player_slug] = cv2.VideoWriter(

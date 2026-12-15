@@ -30,7 +30,7 @@ Every filesystem stem piece (player names, options labels, model tags) goes thro
 | `build_media_filename` | `join_filename_stem` plus a suffix such as `.mp4`. |
 | `unique_filename_component` | Like sanitize, but appends `_2`, `_3`, … if that slug is already used. |
 
-`_build_run_tag` and `_with_run_settings_in_path` (used when `processVideo` writes under `outputVids/`) build their stems with these helpers. `track_and_crop.py` uses the same helpers for its source, timeframe, enrollment, missing-behavior, and player-name segments.
+`_build_run_tag` and `_with_run_settings_in_path` (used when `processVideo` writes under `outputVids/`) build their stems with these helpers. `track_and_crop.py` uses the same helpers for its source, timeframe, enrollment, missing-behavior, player-name, detector-weights, and image-size segments.
 
 ### Settings tag
 
@@ -207,13 +207,13 @@ initial profile before accepting a new track ID.
 Tracked crops are written under `vbPracticeFilm/tracked/`:
 
 ```text
-{source}_{optional timeframe}_{enrollment}_{missing behavior}_{player}.mp4
+{source}_{optional timeframe}_{enrollment}_{missing behavior}_{player}_{detector}_{imgsz}.mp4
 ```
 
 Example:
 
 ```text
-TheSpikeTORQVB_0s-10s_enroll_1s_black_Alex.mp4
+TheSpikeTORQVB_0s-10s_enroll_1s_black_Alex_yolo11s_imgsz1280.mp4
 ```
 
 - `TheSpikeTORQVB` — source-video stem.
@@ -221,6 +221,8 @@ TheSpikeTORQVB_0s-10s_enroll_1s_black_Alex.mp4
 - `enroll_frame`, `enroll_1s`, `enroll_3s`, or `enroll_until_lost` — trusted appearance-enrollment policy.
 - `black` or `hold` — output behavior while no identity is confidently accepted.
 - `Alex` — sanitized player name.
+- `yolo11s` — stem of `YOLO_DETECT_WEIGHTS` in `track_and_crop.py` (`yolo11s.pt`). The file suffix is dropped so the weights name stays one piece.
+- `imgsz1280` — `YOLO_IMGSZ` passed to detection and tracking. Changing either constant changes this ending, so two runs of the same player do not overwrite each other.
 
 Choosing “all four” writes four files, one for each enrollment policy, and processes the video four times. A tracked filename becomes the `video_id` used by later labeling and evaluation.
 
