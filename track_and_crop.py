@@ -1,4 +1,4 @@
-"""Click-select and name players, track with YOLOv8 + BoT-SORT ReID, write padded crops.
+"""Click-select and name players, track with YOLO + BoT-SORT ReID, write padded crops.
 
 Does not save a full-frame tracking overlay. Only the final crop clips are written
 under vbPracticeFilm/tracked/ for use as processVideo inputs.
@@ -32,6 +32,16 @@ PERSON_CLASS_ID = 0
 REID_RECONNECT_SIMILARITY = 0.55
 REID_AMBIGUITY_MARGIN = 0.03
 APPEARANCE_SAMPLE_INTERVAL = 15
+# "keep_id" identity rule: when the athlete's track is lost, only people near
+# where they were last seen, and of similar box height, may be re-acquired.
+# Search radius, in multiples of the athlete's last box height, measured
+# between box centers. It grows the longer the athlete has been missing.
+REACQUIRE_RADIUS_BASE = 0.75
+REACQUIRE_RADIUS_PER_SECOND = 1.5
+REACQUIRE_RADIUS_MAX = 4.0
+# Allowed candidate box height relative to the athlete's last box height.
+# Loose because a crouch or a jump changes the box height a lot.
+REACQUIRE_HEIGHT_RATIO = (0.6, 1.6)
 BBOX_PAD = 0.30
 EMA_ALPHA = 0.35
 OUTPUT_SIZE = (480, 640)  # width, height of the canvas; the crop is fitted inside it
@@ -54,6 +64,18 @@ ENROLLMENT_POLICIES = {
     "until_first_loss": ("until the initial track is first lost", "enroll_until_lost"),
 }
 
+IDENTITY_MODES = {
+    "appearance_every_frame": (
+        "choose the athlete by appearance on every frame (original)",
+        "reid_every_frame",
+    ),
+    "keep_id": (
+        "keep the athlete's track ID while visible; use appearance only to "
+        "re-acquire someone near the last position and of similar size",
+        "keep_id",
+    ),
+}
+
 
 @dataclass
 class Selection:
@@ -64,6 +86,7 @@ class Selection:
     appearance_bank: list[np.ndarray] = field(default_factory=list, repr=False)
     last_appearance_frame: int = 0
     last_seen_frame: int | None = None
+    last_box: tuple[float, float, float, float] | None = None  # raw box when last seen
     original_track_id: int | None = None
     enrollment_started: bool = False
     enrollment_complete: bool = False
@@ -247,7 +270,7 @@ def _prompt_time_range(duration_sec: float | None) -> tuple[float, float]:
         return start, end
 
 
-def _prompt_identity_options() -> tuple[list[str], str]:
+def _prompt_identity_options() -> tuple[list[str], str, str]:
     print("\nInitial appearance enrollment:")
     policy_keys = list(ENROLLMENT_POLICIES)
     for number, key in enumerate(policy_keys, start=1):
@@ -268,6 +291,22 @@ def _prompt_identity_options() -> tuple[list[str], str]:
             break
         print("  Choose 1, 2, 3, 4, or 5.")
 
+    print("\nIdentity rule after enrollment:")
+    mode_keys = list(IDENTITY_MODES)
+    for number, key in enumerate(mode_keys, start=1):
+        print(f"  {number}. {IDENTITY_MODES[key][0]}")
+    while True:
+        try:
+            raw = input("Choose identity rule [2]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nIdentity options cancelled.") from None
+        if not raw:
+            raw = "2"
+        if raw in {"1", "2"}:
+            identity_mode = mode_keys[int(raw) - 1]
+            break
+        print("  Choose 1 or 2.")
+
     print("\nWhile the selected player is not confidently identified:")
     print("  1. write black frames")
     print("  2. keep showing the last crop location")
@@ -279,9 +318,9 @@ def _prompt_identity_options() -> tuple[list[str], str]:
         if not raw:
             raw = "1"
         if raw == "1":
-            return policies, "black"
+            return policies, identity_mode, "black"
         if raw == "2":
-            return policies, "last_crop"
+            return policies, identity_mode, "last_crop"
         print("  Choose 1 or 2.")
 
 
@@ -713,6 +752,66 @@ def _match_frozen_identities(
     return matches
 
 
+def _box_center_height(
+    box: tuple[float, float, float, float],
+) -> tuple[float, float, float]:
+    x1, y1, x2, y2 = box
+    return (x1 + x2) / 2.0, (y1 + y2) / 2.0, max(1.0, y2 - y1)
+
+
+def _reacquire_near_last(
+    sel: Selection,
+    id_to_box: dict[int, tuple[float, float, float, float]],
+    active_features: dict[int, np.ndarray],
+    claimed_ids: set[int],
+    frame_number: int,
+    fps: float,
+) -> tuple[int, float] | None:
+    """Pick a lost athlete's new track ID among nearby, similar-sized people.
+
+    Candidates must be within a radius of the athlete's last box center that
+    grows with time missing, and have a similar box height. Among those, the
+    frozen appearance profile must score at least REID_RECONNECT_SIMILARITY
+    and beat the next candidate by REID_AMBIGUITY_MARGIN. Returns
+    (track_id, similarity) or None.
+    """
+    if not sel.enrollment_complete or not sel.appearance_bank:
+        return None
+    gated: list[tuple[int, np.ndarray]] = []
+    if sel.last_box is not None and sel.last_seen_frame is not None:
+        last_cx, last_cy, last_h = _box_center_height(sel.last_box)
+        seconds_lost = (frame_number - sel.last_seen_frame) / max(fps, 1.0)
+        radius = last_h * min(
+            REACQUIRE_RADIUS_MAX,
+            REACQUIRE_RADIUS_BASE + REACQUIRE_RADIUS_PER_SECOND * seconds_lost,
+        )
+        low, high = REACQUIRE_HEIGHT_RATIO
+        for track_id, box in id_to_box.items():
+            if track_id in claimed_ids or track_id not in active_features:
+                continue
+            cx, cy, h = _box_center_height(box)
+            if np.hypot(cx - last_cx, cy - last_cy) > radius:
+                continue
+            if not (low <= h / last_h <= high):
+                continue
+            gated.append((track_id, active_features[track_id]))
+    else:
+        gated = [
+            (track_id, feature)
+            for track_id, feature in active_features.items()
+            if track_id in id_to_box and track_id not in claimed_ids
+        ]
+    scores = sorted(
+        ((_appearance_similarity(sel, feature), track_id) for track_id, feature in gated),
+        reverse=True,
+    )
+    if not scores or scores[0][0] < REID_RECONNECT_SIMILARITY:
+        return None
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < REID_AMBIGUITY_MARGIN:
+        return None
+    return scores[0][1], scores[0][0]
+
+
 def _write_crops(
     video_path: Path,
     selections: list[Selection],
@@ -723,6 +822,7 @@ def _write_crops(
     bind_frame: int = 1,
     enrollment_policy: str = "first_second",
     missing_output: str = "black",
+    identity_mode: str = "keep_id",
 ) -> list[Path]:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -747,6 +847,7 @@ def _write_crops(
     name_parts.extend(
         (
             ENROLLMENT_POLICIES[enrollment_policy][1],
+            IDENTITY_MODES[identity_mode][1],
             "black" if missing_output == "black" else "hold",
         )
     )
@@ -763,6 +864,11 @@ def _write_crops(
         )
         last_smooth[sel.player_slug] = None
         last_crop_box[sel.player_slug] = None
+    # Per-player counts for the end-of-run summary.
+    stats = {
+        sel.player_slug: {"frames": 0, "found": 0, "lost": 0, "switches": 0}
+        for sel in selections
+    }
 
     # Boxes were clicked on bind_frame. Matching them earlier can lock onto
     # whoever happens to stand there. A later click only matches for about a
@@ -815,13 +921,35 @@ def _write_crops(
             if not was_complete and sel.enrollment_complete and original_visible:
                 trusted_on_freeze[sel_index] = original_id
 
-        identity_matches = _match_frozen_identities(selections, active_features)
+        identity_matches = (
+            _match_frozen_identities(selections, active_features)
+            if identity_mode == "appearance_every_frame"
+            else {}
+        )
 
         for sel_index, sel in enumerate(selections):
             slug = sel.player_slug
             writer = writers[slug]
             previous_id = sel.track_id
-            if sel.enrollment_complete:
+            if sel.enrollment_complete and identity_mode == "keep_id":
+                similarity = None
+                if sel.track_id is not None and sel.track_id in id_to_box:
+                    # Trust the tracker while it still follows the athlete.
+                    accepted_id = sel.track_id
+                else:
+                    claimed = {
+                        other.track_id
+                        for other in selections
+                        if other is not sel
+                        and other.track_id is not None
+                        and other.track_id in id_to_box
+                    }
+                    match = _reacquire_near_last(
+                        sel, id_to_box, active_features, claimed, frame_number, fps
+                    )
+                    accepted_id = match[0] if match is not None else None
+                    similarity = match[1] if match is not None else None
+            elif sel.enrollment_complete:
                 match = identity_matches.get(sel_index)
                 accepted_id = match[0] if match is not None else None
                 similarity = match[1] if match is not None else None
@@ -837,18 +965,25 @@ def _write_crops(
                 similarity = None
 
             if accepted_id is not None and accepted_id != previous_id:
+                sim_text = f"{similarity:.2f}" if similarity is not None else "n/a"
                 print(
-                    f"  ReID reconnected {sel.player_slug}: "
+                    f"  frame {frame_number}: ReID reconnected {sel.player_slug}: "
                     f"id{previous_id} -> id{accepted_id} "
-                    f"(initial-profile similarity {similarity:.2f})"
+                    f"(initial-profile similarity {sim_text})"
                 )
+                if previous_id is not None:
+                    stats[slug]["switches"] += 1
                 sel.track_id = accepted_id
                 # Do not interpolate from the stale pre-disappearance location.
                 last_smooth[slug] = None
                 last_crop_box[slug] = None
             box = id_to_box.get(accepted_id) if accepted_id is not None else None
+            if frame_number >= bind_frame:
+                stats[slug]["frames"] += 1
+                stats[slug]["found" if box is not None else "lost"] += 1
             if box is not None:
                 sel.last_seen_frame = frame_number
+                sel.last_box = box
                 smoothed = _ema_box(last_smooth[slug], box)
                 last_smooth[slug] = smoothed
                 crop_box = _pad_box(smoothed, width, height)
@@ -900,6 +1035,13 @@ def _write_crops(
     else:
         for sel in selections:
             print(f"Bound {sel.player_slug} to track id {sel.track_id}")
+    for sel in selections:
+        counts = stats[sel.player_slug]
+        print(
+            f"Summary {sel.player_slug} ({IDENTITY_MODES[identity_mode][1]}): "
+            f"found on {counts['found']}/{counts['frames']} frames, "
+            f"lost on {counts['lost']}, track-ID switches {counts['switches']}"
+        )
 
     return [output_paths[sel.player_slug] for sel in selections]
 
@@ -928,7 +1070,7 @@ def main() -> None:
             f"Tracking {_format_clock(start_sec)}-{end_label} "
             f"(frames {start_frame}-{end_frame if end_frame is not None else 'end'})"
         )
-    enrollment_policies, missing_output = _prompt_identity_options()
+    enrollment_policies, identity_mode, missing_output = _prompt_identity_options()
 
     print(f"\nLoading detector {YOLO_DETECT_WEIGHTS} ...")
     model = YOLO(YOLO_DETECT_WEIGHTS)
@@ -975,6 +1117,7 @@ def main() -> None:
                 selection_frame,
                 policy,
                 missing_output,
+                identity_mode,
             )
         )
 

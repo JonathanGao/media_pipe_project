@@ -12,7 +12,7 @@ coaching feedback. I'm relatively new to this: when you use a term for the first
 ## Pipeline and status
 1. Record (side of court, aim for 60 fps)
 2. Track + crop one athlete: `track_and_crop.py` (YOLO + BoT-SORT with a frozen-appearance ReID profile,
-   click-to-select). Now uses `yolo11s.pt` at `imgsz=1280` (was yolov8n at 640).
+   click-to-select). Uses `yolo11s.pt` at `imgsz=1280`, identity rule `keep_id` by default.
 3. Pose: MediaPipe PoseLandmarker via `main.py` `processVideo` (settings live in `utils.py`)
 4. Smooth joints (next)
 5. Metrics (next): last-step timing, takeoff, jump height in body heights, elbow pull-back, contact height
@@ -39,12 +39,24 @@ crop height = 1.5 × standing height, anchored at the feet, worked best. Tight (
 the hitting arm/head at contact; loose (2.0×) lost leg detail. Full-frame `num_poses=1` followed the
 wrong person on ~14% of frames (a walker with a ball for the whole pass in rep D).
 
+## Tracking results on reps B, C, D (2026-12-15)
+- Task 1 (detector only): yolov8n@640 vs yolo11s@1280 made little difference. With the original rule
+  (appearance match every frame) the crop went black from the approach/jump through the spike in all six
+  runs; in rep B it then switched to another player. Cause: the athlete's appearance during the jump stops
+  matching the standing enrollment views, so the match is rejected even though the track ID is still fine.
+- Task 2 (identity rule only, yolo11s@1280, enroll 1 s, black when missing): new `keep_id` rule
+  (identity rule option 2, now the default) keeps the track ID while visible and re-acquires only people
+  near the last position with similar box height. Athlete found on frames / total:
+
+  | Rep | Original rule | keep_id | keep_id notes (checked by eye) |
+  |---|---|---|---|
+  | B | 80/150, 3 ID switches (wrong player) | 149/150, 0 switches | right athlete throughout |
+  | C | 75/180 | 147/180 | lost only when walker covers him after landing (13657–end) |
+  | D | 127/180 | 141/180, 1 switch | lost 13757–13786 while walker blocks him; re-acquired correctly |
+
 ## Next tasks, in order
-1. Detector-only test: run `track_and_crop.py` (current yolo11s @1280) on reps B, C, D; note whether it
-   stays on the athlete. Compare with the old yolov8n @640 results.
-2. Identity-logic test: add an option to keep the athlete's current track ID while it is visible and use the
-   frozen-profile ReID only when the athlete is lost, restricted to people near the last position and of
-   similar size. Run B, C, D again with the detector unchanged.
+1. (done) Detector-only test.
+2. (done) Identity-logic test.
 3. Save a per-frame crop window + athlete box (JSON) from `track_and_crop.py`, accounting for the
    letterbox offset, so pose landmarks from a crop can be mapped back to source-video coordinates and
    scored by `evaluate_runs.py` against labels on the original video. Add a feet-anchored 1.5× crop option
