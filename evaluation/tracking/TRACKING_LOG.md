@@ -4,15 +4,30 @@ Does `track_and_crop.py` stay on the selected athlete through a whole rep? One e
 newest last. Change one thing per test so each result has a clear cause.
 
 ## How to run a test
-1. Run `track_and_crop.py` on reps B, C and D of `vbPracticeFilm/1213.mp4` (times below),
-   enrollment option 2 (first second), missing-player output 1 (black).
-2. For each crop video:
-   ```bash
-   python3 evaluation/tracking/check_crop_identity.py --crop vbPracticeFilm/tracked/<video>.mp4 \
-       --ref evaluation/tracking/reference/repB_reference.json --test <testN_name> --rep repB --label <what changed>
-   ```
-3. Spot-check frames flagged `X` or `?` by eye, fix any wrong flags in the per-frame CSV (with a note),
-   and add an entry below.
+Since Test 3, one command reruns a whole test with no clicking (a tap point replaces the click; the
+taps and setups are listed at the top of the script):
+```bash
+python3 evaluation/tracking/run_tracking_tests.py test2_identity     # or no name = all tests
+python3 evaluation/tracking/run_tracking_tests.py --reuse test2_identity   # rescore existing videos only
+```
+It runs `track_and_crop.py` on reps B, C and D (enrollment first second, black when missing, frames
+exactly as in `reference/`), then scores each crop video with `check_crop_identity.py` two ways:
+- `sift`: finds the crop in the source frame by image matching and checks the crop's centre (Test 1 method).
+- `window_json`: reads the JSON that `track_and_crop.py` now writes next to each video and checks whether
+  the box the tracker followed overlaps the reference athlete best (IoU >= 0.5). No image matching, so
+  no blur mis-flags, and it works for crops that are not centred on the athlete (feet-anchored crops).
+  **Use this one as the main number.** It judges who was followed, not how well the crop is framed;
+  framing is measured by `compare_crop_windows.py` (Test 3).
+
+Then spot-check frames flagged `X` or `?` by eye, fix wrong flags in the per-frame CSV (with a note),
+and add an entry below. The runner will not overwrite a per-frame file with notes unless given `--force`.
+
+To run one video by hand:
+```bash
+python3 evaluation/tracking/check_crop_identity.py --crop vbPracticeFilm/tracked/<video>.mp4 \
+    --ref evaluation/tracking/reference/repB_reference.json --test <testN_name> --rep repB --label <what changed> \
+    [--windows vbPracticeFilm/tracked/<video>.json]
+```
 
 Crop videos are not in git (too large). They stay in `vbPracticeFilm/tracked/`; back that folder up.
 
@@ -68,3 +83,118 @@ problem, not the detector. Keep yolo11s @1280 (it handled the occlusion in D cor
 
 **Next:** Test 2, identity logic: follow the athlete's track ID while it is visible; use the frozen appearance
 profile only to re-acquire after he is lost, and only among people near his last position and of similar size.
+
+---
+
+## Test 1 rerun: detector size (2026-12-16)
+
+**Changed:** nothing. Same setups as Test 1 (original identity rule `appearance_every_frame`, pad30 crop),
+rerun with `run_tracking_tests.py` to check the result is repeatable. Clips now end on the reference's last
+frame (150 / 180 / 180 frames; Test 1 had one extra frame per clip).
+
+| Rep | Setup | On athlete | Black | Wrong person | Spike visible | Test 1 (on / black / wrong) |
+|---|---|---|---|---|---|---|
+| B | yolov8n @640 | 34.7% | 93 | 1 | no | 32.5% / 94 / 3 |
+| B | yolo11s @1280 | 38.7% | 70 | **19** | no | 38.4% / 71 / 18 |
+| C | yolov8n @640 | 41.1% | 106 | 0 | no | 40.9% / 107 / 0 |
+| C | yolo11s @1280 | 41.7% | 105 | 0 | no | 41.4% / 106 / 0 |
+| D | yolov8n @640 | 68.9% | 47 | **9** | no | 68.5% / 48 / 9 |
+| D | yolo11s @1280 | 69.4% | 53 | 0 | no | 69.1% / 54 / 0 |
+
+Method `window_json` after by-eye corrections; `sift` gives the same numbers within 2 frames (both are in
+the CSVs). Files: `results/test1_detector_rerun_summary.csv`, `results/test1_detector_rerun_perframe.csv`.
+
+**What happened:** Test 1 reproduces to within a frame or two. The same failures appear at the same moments: the
+crop goes black from the approach through the spike in all six runs; B yolo11s follows the gray-shirt
+player with a ball (frames 116–133); D yolov8n shows the walker while the athlete is hidden (frames 30–38).
+By eye: D frames 40–45 (yolov8n) and 44–45 (yolo11s) are false flags (athlete visible next to the walker).
+B yolov8n frames 85–87: the tracker had the athlete, but the smoothed crop window lagged after a gap, so frame
+85 shows him only at the edge (marked off-centre). Cause: the box smoothing restarts from the old window when
+the *same* track ID returns after a gap (it resets only on an ID change). Not seen in keep_id runs; worth
+fixing later.
+
+**Conclusion:** Test 1's conclusion stands: the detector is not the problem; the identity rule is.
+
+---
+
+## Test 2: identity rule (2026-12-16)
+
+**Changed:** identity rule only, `appearance_every_frame` (original) → `keep_id` (keep the track ID while it is
+visible; re-acquire by appearance only among people near the last position with similar box height).
+Detector yolo11s @1280, pad30 crop.
+
+| Rep | Rule | On athlete | Black | Wrong person | Spike visible |
+|---|---|---|---|---|---|
+| B | original | 38.7% | 70 | **19** | no |
+| B | keep_id | **98.0%** | 1 | 0 | **yes** |
+| C | original | 41.7% | 105 | 0 | no |
+| C | keep_id | **80.6%** | 33 | 0 | **yes** |
+| D | original | 69.4% | 53 | 0 | no |
+| D | keep_id | **77.2%** | 39 | 0 | **yes** |
+
+Files: `results/test2_identity_summary.csv`, `results/test2_identity_perframe.csv`.
+
+**What happened**
+- keep_id shows the athlete through the whole approach, jump and spike in all three reps, with no wrong-person
+  frames. The tracker's own counts match 2026-12-15 (found 149/150, 147/180, 141/180).
+- Its black frames all come after the spike, when a walker covers the athlete. The reference shows he
+  reappears after about 0.3 s (C from frame 156, D from frame 38), but keep_id re-acquires him only in D, at
+  frame 61 (≈0.8 s late), and never in C. So most of those frames are misses, not hidden frames.
+- C frame 145: the followed box drifts onto the walker for one frame as he covers the athlete (by eye: crop
+  mostly shows the walker; marked off-centre).
+
+**Conclusion:** keep_id fixes the main failure (losing the athlete during the jump) and adds no wrong-person
+frames. Keep it as the default. Next tracking weakness: slow re-acquisition after an occlusion (after the spike,
+so it matters less for metrics).
+
+---
+
+## Test 3: crop window (2026-12-16)
+
+**Changed:** crop window only. yolo11s @1280, keep_id, so tracking is identical in every run (identity
+scores are the same for all three: B 98.0%, C 80.6%, D 77.2%, spike visible in all).
+- `pad30`: athlete box + 30% padding (current default)
+- `feet15`: height = 1.5 × standing height (median box height over the last 3 s), bottom 5% below the feet,
+  shaped like the 480×640 canvas, slid (not shrunk) to stay inside the frame
+- `feet15_fit`: feet15, but the window grows or slides so it always contains the athlete's current raw box +5%
+
+Every crop video now has a JSON next to it with, per source frame: the crop window in source pixels, the
+letterbox offset and scale on the canvas, and the athlete box. `source_x = crop_x1 + (u - offset_x) / scale_x`
+maps a crop pixel back to the source video (this is what Task 4 needs).
+
+Framing, from `compare_crop_windows.py --no-pose` (frames where the crop is on the athlete):
+
+| Rep | Crop | Whole athlete in crop | Top cut | Feet cut | Spike ±3 frames whole | Athlete height on canvas |
+|---|---|---|---|---|---|---|
+| B | pad30 | 85.7% | 3 | 2 | 7/7 | 496 px |
+| B | feet15 | 70.3% | 24 | 12 | 7/7 | 406 px |
+| B | feet15_fit | **100%** | 0 | 0 | 7/7 | 406 px |
+| C | pad30 | 93.2% | 0 | 0 | 7/7 | 487 px |
+| C | feet15 | 100% | 0 | 0 | 7/7 | 402 px |
+| C | feet15_fit | **100%** | 0 | 0 | 7/7 | 402 px |
+| D | pad30 | 95.0% | 0 | 0 | 7/7 | 482 px |
+| D | feet15 | 81.8% | 0 | 3 | 7/7 | 420 px |
+| D | feet15_fit | **100%** | 0 | 0 | 7/7 | 420 px |
+
+"Cut" = the reference athlete box sticks out of the crop window by more than 3% of its height.
+Files: `results/test3_crop_window_compare.csv`, `results/test3_crop_window_summary.csv` (identity),
+`results/test3_crop_window_rep{B,C,D}_spike_landmarks.jpg` (crop windows drawn on the spike frame).
+
+**What happened**
+- pad30's misses are at the sides: the smoothed box lags when the athlete runs (B, C, D approach), and in B
+  a few frames cut the raised arm (77–79) or feet (16–17).
+- Plain feet15 was worse in B and D. B: the athlete runs toward the camera (box 310 → 630 px in ≈1 s), and the
+  3 s median "standing height" lags behind, so the window is shorter than he is (top cut, frames 21–44).
+  D: smoothing lag on landing cuts the feet (118–120).
+- feet15_fit removes both problems: the whole athlete is in the crop on every frame of all three reps. Cost:
+  he is ≈15% smaller on the canvas than with pad30 (≈410 vs ≈490 px tall). His size also stays steadier
+  (pad30's window grows and shrinks with the box as the arms go up).
+- Not done yet: the pose half of the comparison (MediaPipe on each crop, landmarks mapped back through the
+  JSON). MediaPipe 1.0.1 cannot load on this machine: `libGLESv2.so.2` is missing (fix:
+  `sudo apt install libgles2`). Then run `compare_crop_windows.py` without `--no-pose`.
+  No hand labels exist on 1213.mp4 yet, so `evaluate_runs.py` (PCK/MPJPE) cannot score these reps; label a few
+  frames per rep with `label_frames.py` (including the spike frame) to get that.
+
+**Conclusion (provisional, framing only):** feet15_fit is the best framing: it never cuts the athlete. Keep pad30 as
+the default until the pose comparison confirms that the smaller athlete doesn't cost pose accuracy.
+

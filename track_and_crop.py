@@ -6,10 +6,22 @@ under vbPracticeFilm/tracked/ for use as processVideo inputs.
 After the video is chosen, you can limit tracking to a start and end time.
 Press Enter at both prompts to use the whole video. In the selection window,
 a/d or the left and right arrow keys step one frame, and w/s or the up and down arrow keys jump one second.
+
+Every crop video gets a JSON file with the same name. For each source frame it holds the crop
+window in source-video pixels and where that window sits on the output canvas (scale + letterbox
+offset), so landmarks found on the crop can be mapped back to the original video.
+
+Run with no arguments for the interactive prompts. For repeatable tests, give everything on the
+command line instead (a tap point replaces the click), e.g.:
+    python3 track_and_crop.py --video vbPracticeFilm/1213.mp4 --start-frame 8965 --end-frame 9114 \
+        --tap 1870,680 --name repB --identity keep_id --crop feet15
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +55,14 @@ REACQUIRE_RADIUS_MAX = 4.0
 # Loose because a crouch or a jump changes the box height a lot.
 REACQUIRE_HEIGHT_RATIO = (0.6, 1.6)
 BBOX_PAD = 0.30
+# "feet15" crop window: height = FEET_CROP_HEIGHT x the athlete's standing height, with its
+# bottom edge FEET_CROP_MARGIN x standing height below the feet. The width follows the output
+# canvas shape, so the crop fills the canvas with no letterbox bars unless it hits a frame edge.
+# Standing height = median box height over the last STANDING_HEIGHT_SECONDS of found frames,
+# which a short jump or crouch barely moves.
+FEET_CROP_HEIGHT = 1.5
+FEET_CROP_MARGIN = 0.05
+STANDING_HEIGHT_SECONDS = 3.0
 EMA_ALPHA = 0.35
 OUTPUT_SIZE = (480, 640)  # width, height of the canvas; the crop is fitted inside it
 TRACKED_DIR = PROJECT_ROOT / "vbPracticeFilm" / "tracked"
@@ -75,6 +95,18 @@ IDENTITY_MODES = {
         "keep_id",
     ),
 }
+
+
+CROP_MODES = {
+    "pad30": ("athlete box + 30% padding (original)", "pad30"),
+    "feet15": ("1.5 x standing height, anchored at the feet", "feet15"),
+    "feet15_fit": (
+        "1.5 x standing height at the feet, grown/shifted to always contain the athlete's box",
+        "feet15fit",
+    ),
+}
+# feet15_fit: margin kept around the athlete's current raw box, as a share of its height.
+FIT_MARGIN = 0.05
 
 
 @dataclass
@@ -130,13 +162,19 @@ def _pad_box(
     return _clamp_box(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0, width, height)
 
 
-def _letterbox(crop: np.ndarray, size: tuple[int, int] = OUTPUT_SIZE) -> np.ndarray:
-    """Scale `crop` uniformly so it fits inside `size`, centered on black."""
+def _letterbox(
+    crop: np.ndarray, size: tuple[int, int] = OUTPUT_SIZE
+) -> tuple[np.ndarray, dict | None]:
+    """Scale `crop` uniformly so it fits inside `size`, centered on black.
+
+    Also returns where it was placed: {"offset_xy", "fitted_wh", "scale_xy"}, so a point
+    (u, v) on the canvas maps back to crop pixel ((u - offset_x) / scale_x, (v - offset_y) / scale_y).
+    """
     canvas_w, canvas_h = size
     canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
     crop_h, crop_w = crop.shape[:2]
     if crop_w <= 0 or crop_h <= 0:
-        return canvas
+        return canvas, None
     scale = min(canvas_w / crop_w, canvas_h / crop_h)
     fitted_w = max(1, min(canvas_w, int(round(crop_w * scale))))
     fitted_h = max(1, min(canvas_h, int(round(crop_h * scale))))
@@ -144,7 +182,55 @@ def _letterbox(crop: np.ndarray, size: tuple[int, int] = OUTPUT_SIZE) -> np.ndar
     x = (canvas_w - fitted_w) // 2
     y = (canvas_h - fitted_h) // 2
     canvas[y : y + fitted_h, x : x + fitted_w] = fitted
-    return canvas
+    # cv2.resize maps the crop's full width onto fitted_w pixels, so the exact
+    # per-axis scale is fitted / original (it can differ from `scale` by rounding).
+    placement = {
+        "offset_xy": [x, y],
+        "fitted_wh": [fitted_w, fitted_h],
+        "scale_xy": [fitted_w / crop_w, fitted_h / crop_h],
+    }
+    return canvas, placement
+
+
+def _feet_anchored_box(
+    smoothed: tuple[float, float, float, float],
+    standing_height: float,
+    width: int,
+    height: int,
+    canvas_size: tuple[int, int] = OUTPUT_SIZE,
+    contain: tuple[float, float, float, float] | None = None,
+) -> tuple[int, int, int, int]:
+    """Crop window FEET_CROP_HEIGHT x standing height tall, bottom just below the feet.
+
+    Centered on the box horizontally, shaped like the canvas, and shifted (not shrunk) to
+    stay inside the frame, so the athlete's scale on the canvas stays steady.
+    With `contain` (the athlete's raw box), the window first grows if it is smaller than that
+    box plus FIT_MARGIN, then shifts so the box fits: smoothing lag and a stale standing height
+    can then no longer cut off the head, raised arm or feet.
+    """
+    x1, _y1, x2, y2 = smoothed
+    aspect = canvas_size[0] / canvas_size[1]
+    crop_h = FEET_CROP_HEIGHT * standing_height
+    if contain is not None:
+        cx1, cy1, cx2, cy2 = contain
+        m = FIT_MARGIN * (cy2 - cy1)
+        crop_h = max(crop_h, (cy2 - cy1) + 2 * m, ((cx2 - cx1) + 2 * m) / aspect)
+    crop_w = crop_h * aspect
+    bottom = y2 + FEET_CROP_MARGIN * standing_height
+    top = bottom - crop_h
+    left = (x1 + x2) / 2.0 - crop_w / 2.0
+    right = left + crop_w
+    if contain is not None:
+        dy = max(0.0, (cy2 + m) - bottom) - max(0.0, top - (cy1 - m))
+        dx = max(0.0, (cx2 + m) - right) - max(0.0, left - (cx1 - m))
+        top, bottom, left, right = top + dy, bottom + dy, left + dx, right + dx
+    if crop_w < width:
+        shift = max(0.0, -left) - max(0.0, right - width)
+        left, right = left + shift, right + shift
+    if crop_h < height:
+        shift = max(0.0, -top) - max(0.0, bottom - height)
+        top, bottom = top + shift, bottom + shift
+    return _clamp_box(left, top, right, bottom, width, height)
 
 
 def _ema_box(
@@ -823,7 +909,9 @@ def _write_crops(
     enrollment_policy: str = "first_second",
     missing_output: str = "black",
     identity_mode: str = "keep_id",
+    crop_mode: str = "pad30",
 ) -> list[Path]:
+    """Track the selections and write one crop video + one JSON window file per player."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Could not open input video: {video_path}")
@@ -849,6 +937,7 @@ def _write_crops(
             ENROLLMENT_POLICIES[enrollment_policy][1],
             IDENTITY_MODES[identity_mode][1],
             "black" if missing_output == "black" else "hold",
+            CROP_MODES[crop_mode][1],
         )
     )
     detector_tag = Path(YOLO_DETECT_WEIGHTS).stem
@@ -864,6 +953,13 @@ def _write_crops(
         )
         last_smooth[sel.player_slug] = None
         last_crop_box[sel.player_slug] = None
+    # Recent raw box heights, for the feet-anchored crop's standing height.
+    height_history = {
+        sel.player_slug: deque(maxlen=max(1, int(round(STANDING_HEIGHT_SECONDS * fps))))
+        for sel in selections
+    }
+    # Per-frame crop windows, saved as JSON next to each crop video.
+    window_frames: dict[str, list[dict]] = {sel.player_slug: [] for sel in selections}
     # Per-player counts for the end-of-run summary.
     stats = {
         sel.player_slug: {"frames": 0, "found": 0, "lost": 0, "switches": 0}
@@ -986,24 +1082,54 @@ def _write_crops(
                 sel.last_box = box
                 smoothed = _ema_box(last_smooth[slug], box)
                 last_smooth[slug] = smoothed
-                crop_box = _pad_box(smoothed, width, height)
+                height_history[slug].append(box[3] - box[1])
+                if crop_mode in ("feet15", "feet15_fit"):
+                    standing = float(np.median(height_history[slug]))
+                    crop_box = _feet_anchored_box(
+                        smoothed, standing, width, height,
+                        contain=box if crop_mode == "feet15_fit" else None,
+                    )
+                else:
+                    crop_box = _pad_box(smoothed, width, height)
                 last_crop_box[slug] = crop_box
+                status = "found"
             else:
                 crop_box = (
                     last_crop_box[slug] if missing_output == "last_crop" else None
                 )
+                if sel.track_id is None:
+                    status = "not_bound"  # before the clicked player is matched to a track
+                else:
+                    status = "held" if crop_box is not None else "lost"
 
-            if crop_box is None:
-                # No box yet for this player; write a black frame to keep timelines aligned.
+            record = {
+                "frame_number": frame_number,
+                "crop_frame_index": frame_number - start_frame,
+                "timestamp_ms": round((frame_number - 1) * 1000.0 / fps, 3),
+                "status": status,
+                "track_id": accepted_id,
+                "athlete_xyxy": [round(v, 1) for v in box] if box is not None else None,
+                "crop_xyxy": None,
+                "offset_xy": None,
+                "fitted_wh": None,
+                "scale_xy": None,
+            }
+            window_frames[slug].append(record)
+
+            crop = None
+            if crop_box is not None:
+                x1, y1, x2, y2 = crop_box
+                crop = frame[y1:y2, x1:x2]
+            if crop is None or crop.size == 0:
+                # No crop for this player; write a black frame to keep timelines aligned.
+                if record["status"] in ("found", "held"):
+                    record["status"] = "lost"
                 writer.write(np.zeros((OUTPUT_SIZE[1], OUTPUT_SIZE[0], 3), dtype=np.uint8))
                 continue
-
-            x1, y1, x2, y2 = crop_box
-            crop = frame[y1:y2, x1:x2]
-            if crop.size == 0:
-                writer.write(np.zeros((OUTPUT_SIZE[1], OUTPUT_SIZE[0], 3), dtype=np.uint8))
-                continue
-            writer.write(_letterbox(crop))
+            canvas, placement = _letterbox(crop)
+            record["crop_xyxy"] = list(crop_box)
+            record.update(placement)
+            writer.write(canvas)
 
         if frame_number % 100 == 0:
             bound = ", ".join(
@@ -1024,6 +1150,43 @@ def _write_crops(
     cap.release()
     for writer in writers.values():
         writer.release()
+
+    for sel in selections:
+        slug = sel.player_slug
+        json_path = output_paths[slug].with_suffix(".json")
+        payload = {
+            "video": _display_path(video_path),
+            "video_id": video_path.name,
+            "fps": fps,
+            "width": width,
+            "height": height,
+            "start_frame": start_frame,
+            "end_frame": frame_number,
+            "crop_video": output_paths[slug].name,
+            "output_wh": list(OUTPUT_SIZE),
+            "player": slug,
+            "settings": {
+                "detector": YOLO_DETECT_WEIGHTS,
+                "imgsz": YOLO_IMGSZ,
+                "tracker": TRACKER_CONFIG.name,
+                "enrollment": enrollment_policy,
+                "identity_mode": identity_mode,
+                "missing_output": missing_output,
+                "crop_mode": crop_mode,
+                "bind_frame": bind_frame,
+            },
+            "mapping": (
+                "Crop video frame k (0-based) is source frame start_frame + k (1-based). "
+                "For a point (u, v) in crop-video pixels, e.g. u = landmark.x * output_wh[0]: "
+                "source_x = crop_xyxy[0] + (u - offset_xy[0]) / scale_xy[0], "
+                "source_y = crop_xyxy[1] + (v - offset_xy[1]) / scale_xy[1]. "
+                "crop_xyxy is null on black frames (athlete not found). "
+                "athlete_xyxy is the tracker's raw box in source pixels."
+            ),
+            "frames": window_frames[slug],
+        }
+        json_path.write_text(json.dumps(payload, separators=(",", ":")))
+        print(f"Saved crop windows to {json_path}")
 
     unbound = [sel.player_slug for sel in selections if sel.track_id is None]
     if unbound:
@@ -1046,7 +1209,128 @@ def _write_crops(
     return [output_paths[sel.player_slug] for sel in selections]
 
 
-def main() -> None:
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def _prompt_crop_mode() -> str:
+    print("\nCrop window:")
+    keys = list(CROP_MODES)
+    for number, key in enumerate(keys, start=1):
+        print(f"  {number}. {CROP_MODES[key][0]}")
+    while True:
+        try:
+            raw = input("Choose crop window [1]: ").strip() or "1"
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nCrop option cancelled.") from None
+        if raw in {str(n) for n in range(1, len(keys) + 1)}:
+            return keys[int(raw) - 1]
+        print(f"  Choose 1-{len(keys)}.")
+
+
+def _box_at_tap(
+    boxes: list[tuple[float, float, float, float]], x: float, y: float
+) -> tuple[float, float, float, float] | None:
+    """The detected box under a tap; if boxes overlap there, the one whose center is nearest."""
+    hits = [b for b in boxes if b[0] <= x <= b[2] and b[1] <= y <= b[3]]
+    if not hits:
+        return None
+    return min(hits, key=lambda b: np.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y))
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Track one athlete and write a crop video + JSON crop windows. "
+        "With no arguments, asks interactively."
+    )
+    ap.add_argument("--video", help="source video path")
+    when = ap.add_argument_group("clip (seconds or 1-based frames; default whole video)")
+    when.add_argument("--start", type=float, help="start time in seconds")
+    when.add_argument("--end", type=float, help="end time in seconds")
+    when.add_argument("--start-frame", type=int, help="first 1-based frame")
+    when.add_argument("--end-frame", type=int, help="last 1-based frame (inclusive)")
+    ap.add_argument("--tap", help="x,y pixel on the athlete in the first frame (replaces the click)")
+    ap.add_argument("--name", default="athlete", help="player name used in the output filename")
+    ap.add_argument("--enroll", choices=list(ENROLLMENT_POLICIES), default="first_second")
+    ap.add_argument("--identity", choices=list(IDENTITY_MODES), default="keep_id")
+    ap.add_argument("--missing", choices=["black", "last_crop"], default="black")
+    ap.add_argument("--crop", choices=list(CROP_MODES), default="pad30")
+    ap.add_argument("--detector", default=YOLO_DETECT_WEIGHTS, help="YOLO weights file")
+    ap.add_argument("--imgsz", type=int, default=YOLO_IMGSZ, help="YOLO input size")
+    return ap.parse_args(argv)
+
+
+def run_batch(args: argparse.Namespace) -> list[Path]:
+    """Non-interactive run: everything comes from the command line."""
+    global YOLO_DETECT_WEIGHTS, YOLO_IMGSZ
+    YOLO_DETECT_WEIGHTS, YOLO_IMGSZ = args.detector, args.imgsz
+    if not args.video or not args.tap:
+        raise SystemExit("--video and --tap are both needed for a command-line run.")
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (Path.cwd() / video_path).resolve()
+    fps, _w, _h, frame_count, _duration = _read_video_info(video_path)
+    if args.start_frame is not None or args.end_frame is not None:
+        start_frame = args.start_frame or 1
+        end_frame = args.end_frame
+        start_sec = (start_frame - 1) / fps
+        # end of the last frame, so --end-frame 9114 at 30 fps is named 5m3s8
+        end_sec = end_frame / fps if end_frame is not None else float("inf")
+    else:
+        start_sec = args.start or 0.0
+        end_sec = args.end if args.end is not None else float("inf")
+        start_frame, end_frame = _frame_bounds(fps, frame_count, start_sec, end_sec)
+    whole = start_frame <= 1 and end_frame is None
+    if whole:
+        time_slug = None
+    elif end_sec == float("inf"):
+        time_slug = f"from{_time_slug(start_sec)}"
+    else:
+        time_slug = f"{_time_slug(start_sec)}-{_time_slug(end_sec)}"
+
+    tap_x, tap_y = (float(v) for v in args.tap.split(","))
+    model = YOLO(YOLO_DETECT_WEIGHTS)
+    cap = cv2.VideoCapture(str(video_path))
+    _seek_to_frame(cap, start_frame)
+    ok, first = cap.read()
+    cap.release()
+    if not ok:
+        raise SystemExit(f"Could not read frame {start_frame} of {video_path.name}")
+    box = _box_at_tap(_detect_people(model, first), tap_x, tap_y)
+    if box is None:
+        raise SystemExit(f"No person detected under the tap ({tap_x:.0f}, {tap_y:.0f}) on frame {start_frame}.")
+    slug = sanitize_filename_component(args.name) or "athlete"
+    print(
+        f"Tracking {video_path.name} frames {start_frame}-{end_frame or 'end'}: {slug} at "
+        f"box {[round(v) for v in box]}, {YOLO_DETECT_WEIGHTS} @{YOLO_IMGSZ}, "
+        f"{args.enroll}, {args.identity}, {args.missing}, crop {args.crop}"
+    )
+    return _write_crops(
+        video_path,
+        [Selection(box=box, player_slug=slug)],
+        YOLO(YOLO_DETECT_WEIGHTS),
+        start_frame,
+        end_frame,
+        time_slug,
+        start_frame,
+        args.enroll,
+        args.missing,
+        args.identity,
+        args.crop,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    import sys
+
+    if (argv if argv is not None else sys.argv[1:]):
+        for path in run_batch(_parse_args(argv)):
+            print(f"Wrote {path}")
+        return
+
     video_path = prompt_for_video(action="track and crop")
     fps, _width, _height, frame_count, duration = _read_video_info(video_path)
     start_sec, end_sec = _prompt_time_range(duration)
@@ -1071,6 +1355,7 @@ def main() -> None:
             f"(frames {start_frame}-{end_frame if end_frame is not None else 'end'})"
         )
     enrollment_policies, identity_mode, missing_output = _prompt_identity_options()
+    crop_mode = _prompt_crop_mode()
 
     print(f"\nLoading detector {YOLO_DETECT_WEIGHTS} ...")
     model = YOLO(YOLO_DETECT_WEIGHTS)
@@ -1118,10 +1403,11 @@ def main() -> None:
                 policy,
                 missing_output,
                 identity_mode,
+                crop_mode,
             )
         )
 
-    print("\nWrote crop clips:")
+    print("\nWrote crop clips (each with a .json of crop windows):")
     for path in outputs:
         print(f"  {path}")
     print(
