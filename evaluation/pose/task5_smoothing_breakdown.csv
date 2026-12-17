@@ -1,0 +1,17 @@
+run_id,filter,jitter_px,arm_err_px,arm_joints
+33,raw,8.05,23.9,67
+35,hampel,7.82,23.9,67
+36,lp3hz,2.72,30.7,67
+37,hampel_lp3hz,2.58,29.8,67
+38,lp4hz,3.4,27.8,67
+39,hampel_lp4hz,3.22,26.9,67
+40,lp5hz,3.91,26.7,67
+41,hampel_lp5hz,3.71,25.7,67
+42,lp6hz,4.33,26.6,67
+43,hampel_lp6hz,4.15,25.6,67
+44,lp8hz,5.17,27.5,67
+45,hampel_lp8hz,4.93,26.3,67
+46,lp10hz,6.26,27.5,67
+47,hampel_lp10hz,5.91,26.5,67
+48,lp12hz,7.49,26.1,67
+49,hampel_lp12hz,7.1,25.5,67

@@ -18,6 +18,11 @@ Choosing frames:
 
   Pressing n on a frame with no joints clicked saves nothing for it (use it if the athlete is hidden).
 
+Before labeling starts it reminds you to include at least 3 frames in the critical window (20 frames
+before to 10 frames after ball contact, the arm swing) and waits for Enter. For videos with known
+contact frames (the test reps of 1213.mp4) it also counts the chosen frames in each rep's window and
+suggests frames to add.
+
 Joints are stored as normalized coordinates (0-1) in the ground_truth table.
 """
 
@@ -28,7 +33,15 @@ from pathlib import Path
 
 import cv2
 from sqlManager import deleteGroundTruthFrame, ensure_tables, upsertGroundTruthJoint
-from utils import PROJECT_ROOT, get_model_settings, prompt_for_video
+from utils import (
+    CRITICAL_FRAMES_AFTER,
+    CRITICAL_FRAMES_BEFORE,
+    MIN_CRITICAL_LABELS,
+    PROJECT_ROOT,
+    get_model_settings,
+    known_contact_frames,
+    prompt_for_video,
+)
 
 model_settings = get_model_settings()
 LABEL_JOINTS = model_settings.label_joints
@@ -128,6 +141,39 @@ def _choose_frames(
     return frame_numbers
 
 
+def _critical_window_reminder(video_id: str, frame_numbers: list[int]) -> bool:
+    """Print the critical-window reminder and check the chosen frames. Returns False if the user quits."""
+    window = f"{CRITICAL_FRAMES_BEFORE} frames before to {CRITICAL_FRAMES_AFTER} frames after ball contact"
+    print(f"\nReminder: label at least {MIN_CRITICAL_LABELS} frames inside the critical window "
+          f"({window}, the arm swing) for each rep.")
+    chosen = set(frame_numbers)
+    reps = known_contact_frames(video_id)
+    short = []
+    for rep in reps:
+        if not chosen & set(range(rep["first"], rep["last"] + 1)):
+            continue  # this rep isn't being labeled now
+        lo, hi = rep["contact"] - CRITICAL_FRAMES_BEFORE, rep["contact"] + CRITICAL_FRAMES_AFTER
+        inside = sorted(f for f in chosen if lo <= f <= hi)
+        mark = "OK" if len(inside) >= MIN_CRITICAL_LABELS else "TOO FEW"
+        print(f"  {rep['rep']}: contact at frame {rep['contact']}, window {lo}-{hi}: "
+              f"{len(inside)} chosen frame(s) inside {inside} -> {mark}")
+        if len(inside) < MIN_CRITICAL_LABELS:
+            # evenly spread suggestions across the window, skipping frames already chosen
+            need = MIN_CRITICAL_LABELS - len(inside)
+            pool = [f for f in range(lo, hi + 1) if f not in chosen]
+            step = max(1, len(pool) // (need + 1))
+            short.append((rep["rep"], pool[step - 1::step][:need]))
+    if not reps:
+        print("  (No known contact frames for this video: check the window yourself.)")
+    for name, add in short:
+        print(f"  Suggest adding for {name}: --frames {' '.join(map(str, add))}")
+    try:
+        answer = input("Press Enter to start labeling, or q then Enter to quit and change the frames: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() != "q"
+
+
 def label_video(
     video_path: Path,
     video_id: str,
@@ -155,6 +201,10 @@ def label_video(
     print(f"Labeling {video_id}")
     print(f"Video: {video_path} ({width}x{height}, {total_frames} frames @ {fps:.2f} fps)")
     print(f"Sampled frames: {frame_numbers}")
+    if not _critical_window_reminder(video_id, frame_numbers):
+        cap.release()
+        print("Quit before labeling; nothing saved.")
+        return
 
     window_name = "Ground Truth Labeler"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)

@@ -3,6 +3,10 @@
 Compares DB ground_truth rows to landmarks rows for the same video_id.
 Does not compare input vs output video files.
 
+Runs that cover only part of the video (pose_on_crops.py stores "frame_ranges" in settings_json,
+e.g. reps B, C, D of 1213.mp4) are scored only on labeled frames inside those ranges, so labels
+elsewhere in the video don't count as misses. Other runs are scored on every labeled frame.
+
 Run without arguments to pick a source video from the project folder.
 Checks that the file opens and that ground-truth labels and runs exist
 for that video_id before scoring.
@@ -11,6 +15,7 @@ for that video_id before scoring.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import statistics
 from collections import defaultdict
@@ -102,6 +107,17 @@ def _best_person_prediction(
     return preds_by_person[best_person]
 
 
+def _frames_scored(settings_json: str | None, labeled_frames: set[int]) -> set[int]:
+    """Labeled frames inside the run's "frame_ranges" (inclusive), or all labeled frames if it has none."""
+    try:
+        ranges = json.loads(settings_json).get("frame_ranges") if settings_json else None
+    except (ValueError, AttributeError):
+        ranges = None
+    if not ranges:
+        return set(labeled_frames)
+    return {f for f in labeled_frames if any(a <= f <= b for a, b in ranges)}
+
+
 def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.DataFrame:
     ensure_tables()
     width, height = _open_source_dims(source_video)
@@ -142,6 +158,7 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
 
     results = []
     for run_id, model_version, settings_json in runs:
+        run_frames = _frames_scored(settings_json, labeled_frames)
         landmark_rows = loadLandmarksForRun(run_id, video_id)
         # frame -> person -> idx -> (x, y)
         preds: dict[int, dict[int, dict[int, tuple[float, float]]]] = defaultdict(
@@ -150,7 +167,7 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
         frames_with_any_pose = set()
         for frame_number, person_id, idx, x, y in landmark_rows:
             preds[frame_number][person_id][idx] = (x, y)
-            if frame_number in labeled_frames:
+            if frame_number in run_frames:
                 frames_with_any_pose.add(frame_number)
 
         errors = []
@@ -161,6 +178,8 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
         correct_person_frames = 0
 
         for frame_number, gt_by_idx in gt_by_frame.items():
+            if frame_number not in run_frames:
+                continue
             torso = _torso_length_px(gt_by_idx, width, height)
             # Fallback threshold if torso joints weren't labeled on this frame.
             fallback_threshold_01 = 0.1 * math.hypot(width, height) * 0.25
@@ -195,12 +214,12 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
         mpjpe = float(sum(errors) / len(errors)) if errors else float("nan")
         median_error = float(statistics.median(errors)) if errors else float("nan")
         correct_person_rate = (
-            correct_person_frames / len(labeled_frames) if labeled_frames else float("nan")
+            correct_person_frames / len(run_frames) if run_frames else float("nan")
         )
         pck_01 = (pck_hits_01 / pck_total) if pck_total else float("nan")
         pck_02 = (pck_hits_02 / pck_total) if pck_total else float("nan")
         detection_rate = (
-            len(frames_with_any_pose) / len(labeled_frames) if labeled_frames else float("nan")
+            len(frames_with_any_pose) / len(run_frames) if run_frames else float("nan")
         )
 
         if matched_joints == 0:
@@ -221,7 +240,7 @@ def evaluate_video(video_id: str, source_video: Path, output_csv: Path) -> pd.Da
                 "correct_person_rate": correct_person_rate,
                 "matched_joints": matched_joints,
                 "labeled_joints": pck_total,
-                "labeled_frames": len(labeled_frames),
+                "labeled_frames": len(run_frames),
                 "detected_labeled_frames": len(frames_with_any_pose),
                 "settings_json": settings_json,
             }

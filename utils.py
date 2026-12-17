@@ -119,6 +119,35 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 # Output videos have skeletons drawn on them; skip them in the video picker.
 EXCLUDED_VIDEO_DIRS = {".venv", ".git", "__pycache__", "outputVids"}
 
+# The arm swing around ball contact: the frames that matter most for scoring pose (smoothing test, Task 5).
+# label_frames.py reminds you to label at least MIN_CRITICAL_LABELS frames in this window per rep, and
+# evaluation/pose/smoothing_breakdown.py measures the hitting-arm error inside it.
+CRITICAL_FRAMES_BEFORE = 20
+CRITICAL_FRAMES_AFTER = 10
+MIN_CRITICAL_LABELS = 3
+TRACKING_REFERENCE_DIR = PROJECT_ROOT / "evaluation" / "tracking" / "reference"
+
+
+def known_contact_frames(video_id: str) -> list[dict]:
+    """Test reps of this video with a known contact frame, from the tracking references.
+
+    Each item: {"rep", "contact", "first", "last"} (1-based source frames). Contact = the frame where the
+    athlete's box reaches highest (arm up at contact). Empty for videos without references.
+    """
+    import json
+
+    reps = []
+    for path in sorted(TRACKING_REFERENCE_DIR.glob("*_reference.json")):
+        ref = json.loads(path.read_text())
+        if ref.get("video_id") != video_id:
+            continue
+        frames = ref["frames"]
+        tops = [f["target_xyxy"][1] if f["target_xyxy"] else float("inf") for f in frames]
+        contact = frames[tops.index(min(tops))]["frame_number"]
+        reps.append({"rep": path.stem.replace("_reference", ""), "contact": contact,
+                     "first": frames[0]["frame_number"], "last": frames[-1]["frame_number"]})
+    return reps
+
 
 def find_project_videos(root: Path | None = None) -> list[Path]:
     """Source videos under the project folder, excluding outputVids and tooling dirs."""

@@ -1164,7 +1164,8 @@ def _write_crops(
             "width": width,
             "height": height,
             "start_frame": start_frame,
-            "end_frame": frame_number,
+            # last frame written (frame_number has already moved one past it when the loop stops)
+            "end_frame": window_frames[slug][-1]["frame_number"] if window_frames[slug] else start_frame - 1,
             "crop_video": output_paths[slug].name,
             "output_wh": list(OUTPUT_SIZE),
             "player": slug,
