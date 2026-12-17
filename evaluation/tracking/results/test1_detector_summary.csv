@@ -1,0 +1,7 @@
+test,rep,setup,frames,athlete,black,wrong_person,off_center,unclear,pct_on_athlete,spike_frame,spike_visible
+test1_detector,repB,yolo11s_imgsz1280,151,58,71,18,1,3,38.4,89,no
+test1_detector,repB,yolov8n_imgsz640,151,49,94,3,2,3,32.5,89,no
+test1_detector,repC,yolo11s_imgsz1280,181,75,106,0,0,0,41.4,80,no
+test1_detector,repC,yolov8n_imgsz640,181,74,107,0,0,0,40.9,80,no
+test1_detector,repD,yolo11s_imgsz1280,181,125,54,0,0,2,69.1,111,no
+test1_detector,repD,yolov8n_imgsz640,181,124,48,9,0,0,68.5,111,no
