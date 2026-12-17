@@ -11,6 +11,13 @@ Controls (per joint):
   r           - reset all joints on the current frame
   q           - save progress and quit
 
+Choosing frames:
+  (default)              --num-samples frames evenly spaced over the whole video
+  --range-s 298.8 303.8  --num-samples frames evenly spaced inside that time range
+  --frames 9011 9021 ... exactly these 1-based frame numbers
+
+  Pressing n on a frame with no joints clicked saves nothing for it (use it if the athlete is hidden).
+
 Joints are stored as normalized coordinates (0-1) in the ground_truth table.
 """
 
@@ -89,11 +96,45 @@ def _save_frame_labels(video_id: str, state: FrameLabelState):
     )
 
 
+def _choose_frames(
+    total_frames: int,
+    fps: float,
+    num_samples: int,
+    start_ms: float | None = None,
+    frames: list[int] | None = None,
+    range_s: tuple[float, float] | None = None,
+) -> list[int]:
+    """Which 1-based frame numbers to label.
+
+    frames   : exact frame numbers (wins over everything else)
+    range_s  : (start, end) in seconds; num_samples evenly spaced frames inside it
+    otherwise: num_samples evenly spaced over the whole video, optionally from start_ms on
+    """
+    if frames:
+        return sorted({f for f in frames if 1 <= f <= total_frames})
+    if range_s is not None:
+        first = max(1, int(round(range_s[0] * fps)) + 1)
+        last = min(total_frames, int(round(range_s[1] * fps)) + 1)
+        if last < first:
+            raise SystemExit(f"--range-s end must be after start: {range_s}")
+        span = _sample_frame_numbers(last - first + 1, num_samples)
+        return [first + f - 1 for f in span]
+    frame_numbers = _sample_frame_numbers(total_frames, num_samples)
+    if start_ms is not None:
+        start_frame = max(1, int(start_ms / 1000.0 * fps) + 1)
+        frame_numbers = [fn for fn in frame_numbers if fn >= start_frame]
+        if not frame_numbers:
+            frame_numbers = [min(start_frame, total_frames)]
+    return frame_numbers
+
+
 def label_video(
     video_path: Path,
     video_id: str,
     num_samples: int = 30,
     start_ms: float | None = None,
+    frames: list[int] | None = None,
+    range_s: tuple[float, float] | None = None,
 ):
     ensure_tables()
     cap = cv2.VideoCapture(str(video_path))
@@ -109,12 +150,7 @@ def label_video(
         cap.release()
         raise SystemExit(f"Invalid video dimensions: {width}x{height}")
 
-    frame_numbers = _sample_frame_numbers(total_frames, num_samples)
-    if start_ms is not None:
-        start_frame = max(1, int(start_ms / 1000.0 * fps) + 1)
-        frame_numbers = [fn for fn in frame_numbers if fn >= start_frame]
-        if not frame_numbers:
-            frame_numbers = [min(start_frame, total_frames)]
+    frame_numbers = _choose_frames(total_frames, fps, num_samples, start_ms, frames, range_s)
 
     print(f"Labeling {video_id}")
     print(f"Video: {video_path} ({width}x{height}, {total_frames} frames @ {fps:.2f} fps)")
@@ -212,6 +248,21 @@ def main():
         default=None,
         help="Optional earliest timestamp (ms) to include in sampling",
     )
+    parser.add_argument(
+        "--frames",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Exact 1-based frame numbers to label (overrides sampling), e.g. --frames 9011 9021 9032",
+    )
+    parser.add_argument(
+        "--range-s",
+        type=float,
+        nargs=2,
+        metavar=("START", "END"),
+        default=None,
+        help="Only sample inside this time range (seconds), --num-samples frames evenly spaced",
+    )
     args = parser.parse_args()
 
     video_path = args.video or prompt_for_video(PROJECT_ROOT, action="label")
@@ -219,7 +270,14 @@ def main():
         raise SystemExit(f"Video not found: {video_path}")
     video_id = args.video_id or video_path.name
 
-    label_video(video_path, video_id, num_samples=args.num_samples, start_ms=args.start_ms)
+    label_video(
+        video_path,
+        video_id,
+        num_samples=args.num_samples,
+        start_ms=args.start_ms,
+        frames=args.frames,
+        range_s=tuple(args.range_s) if args.range_s else None,
+    )
 
 
 if __name__ == "__main__":
