@@ -189,12 +189,43 @@ Files: `results/test3_crop_window_compare.csv`, `results/test3_crop_window_summa
 - feet15_fit removes both problems: the whole athlete is in the crop on every frame of all three reps. Cost:
   he is ≈15% smaller on the canvas than with pad30 (≈410 vs ≈490 px tall). His size also stays steadier
   (pad30's window grows and shrinks with the box as the arms go up).
-- Not done yet: the pose half of the comparison (MediaPipe on each crop, landmarks mapped back through the
-  JSON). MediaPipe 1.0.1 cannot load on this machine: `libGLESv2.so.2` is missing (fix:
-  `sudo apt install libgles2`). Then run `compare_crop_windows.py` without `--no-pose`.
-  No hand labels exist on 1213.mp4 yet, so `evaluate_runs.py` (PCK/MPJPE) cannot score these reps; label a few
-  frames per rep with `label_frames.py` (including the spike frame) to get that.
 
-**Conclusion (provisional, framing only):** feet15_fit is the best framing: it never cuts the athlete. Keep pad30 as
-the default until the pose comparison confirms that the smaller athlete doesn't cost pose accuracy.
+**Pose on the crops (2026-12-17)**, after installing `libgles2` so MediaPipe loads. MediaPipe full, `num_poses=1`
+(main.py options5 thresholds). Landmarks are mapped back to the source video through the JSON and scored against
+the hand labels in `evaluation/labels/1213_ground_truth.csv` (labeled frames inside each rep: B 14, C 15, D 13,
+including each spike frame), using `evaluate_runs.py`'s own functions, so PCK, MPJPE and correct person mean the same
+as there. Labels are scored straight from the CSV; nothing is written to the database (storing runs is Task 4).
+
+| Rep | Crop | Pose found | Pose at spike ±3 | PCK@0.1 | PCK@0.2 | MPJPE | Correct person |
+|---|---|---|---|---|---|---|---|
+| B | pad30 | 92.6% | 6/7 | 0.500 | 0.769 | 19.9 px | 13/14 |
+| B | feet15 | 81.9% | 7/7 | 0.500 | 0.906 | 16.2 px | 14/14 |
+| B | feet15_fit | 87.9% | 7/7 | **0.550** | **0.931** | **15.1 px** | 14/14 |
+| C | pad30 | 100% | 7/7 | 0.412 | 0.697 | 23.9 px | 12/15 |
+| C | feet15 | 99.3% | 7/7 | 0.418 | 0.703 | 23.5 px | 12/15 |
+| C | feet15_fit | 99.3% | 7/7 | 0.418 | **0.715** | 23.9 px | 12/15 |
+| D | pad30 | 97.2% | 7/7 | 0.567 | 0.840 | **15.5 px** | 13/13 |
+| D | feet15 | 99.3% | 7/7 | 0.600 | **0.860** | 16.1 px | 13/13 |
+| D | feet15_fit | 97.9% | 7/7 | 0.600 | 0.840 | 19.0 px | 13/13 |
+| **All** | pad30 | | | 0.491 | 0.766 | 19.7 px | 38/42 |
+| **All** | feet15 | | | 0.503 | 0.821 | 18.5 px | 39/42 |
+| **All** | feet15_fit | | | **0.520** | **0.827** | 19.2 px | 39/42 |
+
+PCK@0.2 = share of labeled joints within 0.2 torso lengths of the click (a missing pose counts as a miss).
+"Pose found" is over all frames with a crop; the other columns are over labeled frames only. Files:
+`results/test3_crop_window_compare.csv`, `results/test3_crop_window_rep{B,C,D}_spike_landmarks.jpg` (mapped
+landmarks of all three crops drawn on the spike frame: they land on the athlete, so the mapping works).
+
+- The difference is mostly rep B (the athlete runs toward the camera): pad30 missed the pose on one labeled
+  frame (148 of 160 joints predicted) and was further off on others; PCK@0.2 0.769 vs 0.931 for feet15_fit.
+- C and D are close to a tie. In D, feet15_fit's MPJPE is higher (19.0 vs 15.5 px) with equal PCK@0.2, so a few
+  joints are further off; not looked into yet.
+- C's 3 wrong-person frames are the same for every crop: labeled frames after the walker passes, where keep_id
+  has not re-acquired the athlete (black), so they are tracking misses, not crop misses.
+- Caveat: 42 labeled frames is a small sample; differences of a few PCK points are within noise.
+
+**Conclusion:** feet15_fit is the best crop window: it is the only one that never cuts the athlete, and it has the
+best pooled PCK (0.520 / 0.827 vs pad30's 0.491 / 0.766), the gain coming from the hardest rep (B). The smaller
+athlete on the canvas did not cost accuracy. Made the default in `track_and_crop.py` (2026-12-17).
+`run_tracking_tests.py` still pins pad30 for Tests 1 and 2, so their reruns stay comparable.
 

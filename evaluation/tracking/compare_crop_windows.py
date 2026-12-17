@@ -1,5 +1,5 @@
 """
-compare_crop_windows.py - compare crop-window options (e.g. pad30 vs feet15) without hand labels.
+compare_crop_windows.py - compare crop-window options (e.g. pad30 vs feet15).
 
 For each crop video + its JSON from track_and_crop.py, against a reference track (reference/):
   Framing (from the JSON crop windows and the reference athlete box)
@@ -14,6 +14,13 @@ For each crop video + its JSON from track_and_crop.py, against a reference track
                     sit on the reference athlete (median landmark inside his box)
     spike_pose      frames around the spike with a pose on the athlete
     mean_visibility MediaPipe's own visibility, averaged over landmarks and frames
+  Accuracy against hand labels (evaluation/labels/<video>_ground_truth.csv, frames inside the rep),
+  defined exactly as in evaluate_runs.py (its functions are reused):
+    label_frames    labeled frames inside this rep
+    pck_0_1/0_2     share of labeled joints within 0.1 / 0.2 torso lengths (missing pose = miss)
+    mpjpe_px        mean joint error in source pixels, over joints that were predicted
+    correct_person  labeled frames whose median joint error is within 0.5 torso lengths
+    matched_joints / labeled_joints   for pooling reps (PCK hits are pck x labeled_joints)
 The mapping back to the source is what Task 4 will use to store landmarks; landing on the
 reference box checks it. A picture of the spike frame with the mapped landmarks is saved too.
 
@@ -34,6 +41,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+LABELS = ROOT / "evaluation" / "labels"
 RESULTS = HERE / "results"
 MODEL = ROOT / "models" / "pose_landmarker_full.task"
 SPIKE_WINDOW = 3
@@ -70,6 +78,60 @@ def _create(mp):
     return mp.tasks.vision.PoseLandmarker.create_from_options(o)
 
 
+def load_labels(ref):
+    """frame_number -> {idx: (x, y) normalized} for labeled frames inside the rep, or {}."""
+    path = LABELS / f"{Path(ref['video_id']).stem}_ground_truth.csv"
+    if not path.exists():
+        return {}
+    first, last = ref["frames"][0]["frame_number"], ref["frames"][-1]["frame_number"]
+    out = {}
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            f = int(r["frame_number"])
+            if r["video_id"] == ref["video_id"] and first <= f <= last:
+                out.setdefault(f, {})[int(r["idx"])] = (float(r["x"]), float(r["y"]))
+    return out
+
+
+def score_labels(labels, preds, width, height):
+    """PCK / MPJPE / correct person as evaluate_runs.py defines them. preds: frame -> {idx: (px, py)}."""
+    import math
+    import statistics
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from evaluate_runs import CORRECT_PERSON_TORSO_RATIO, _pixel_distance, _torso_length_px
+
+    torsos = [t for t in (_torso_length_px(g, width, height) for g in labels.values()) if t]
+    typical = statistics.median(torsos) if torsos else 0.25 * math.hypot(width, height)
+    errors, hits1, hits2, total, correct = [], 0, 0, 0, 0
+    for frame, gt in labels.items():
+        torso = _torso_length_px(gt, width, height)
+        thr = torso if torso is not None else 0.25 * math.hypot(width, height)
+        pred = preds.get(frame, {})
+        frame_err = []
+        for idx, (gx, gy) in gt.items():
+            total += 1
+            if idx not in pred:
+                continue
+            px, py = pred[idx][0] / width, pred[idx][1] / height
+            e = _pixel_distance(gx, gy, px, py, width, height)
+            errors.append(e)
+            frame_err.append(e)
+            hits1 += e <= 0.1 * thr
+            hits2 += e <= 0.2 * thr
+        if frame_err and statistics.median(frame_err) <= CORRECT_PERSON_TORSO_RATIO * (torso or typical):
+            correct += 1
+    return {
+        "label_frames": len(labels),
+        "pck_0_1": round(hits1 / total, 3) if total else None,
+        "pck_0_2": round(hits2 / total, 3) if total else None,
+        "mpjpe_px": round(sum(errors) / len(errors), 1) if errors else None,
+        "correct_person": f"{correct}/{len(labels)}",
+        "matched_joints": len(errors),
+        "labeled_joints": total,
+    }
+
+
 def score_run(video, ref, spike, use_pose=True):
     windows = json.load(open(Path(video).with_suffix(".json")))
     out_w, out_h = windows["output_wh"]
@@ -78,6 +140,8 @@ def score_run(video, ref, spike, use_pose=True):
     cap = cv2.VideoCapture(str(video))
     mp, lm = make_landmarker() if use_pose else (None, None)
     rows, spike_pts = [], None
+    labels = load_labels(ref) if use_pose else {}
+    label_preds = {}
     for i, r in enumerate(ref["frames"]):
         ok, img = cap.read()
         if not ok:
@@ -107,6 +171,8 @@ def score_run(video, ref, spike, use_pose=True):
                     row["pose_on"] = inside(box, mx, my)
                 if i == spike:
                     spike_pts = pts
+                if r["frame_number"] in labels:
+                    label_preds[r["frame_number"]] = dict(enumerate(pts))
         rows.append(row)
     if lm is not None:
         lm.close()
@@ -127,6 +193,8 @@ def score_run(video, ref, spike, use_pose=True):
         "mean_visibility": round(float(np.mean([r["vis"] for r in crop if r["vis"] is not None])), 3)
         if any(r["vis"] is not None for r in crop) else None,
     }
+    if labels and lm is not None:
+        summary.update(score_labels(labels, label_preds, windows["width"], windows["height"]))
     return summary, spike_pts
 
 

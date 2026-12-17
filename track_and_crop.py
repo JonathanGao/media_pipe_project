@@ -105,6 +105,9 @@ CROP_MODES = {
         "feet15fit",
     ),
 }
+# Default crop window: feet15_fit had the best framing and pose accuracy in tracking Test 3
+# (evaluation/tracking/TRACKING_LOG.md).
+DEFAULT_CROP_MODE = "feet15_fit"
 # feet15_fit: margin kept around the athlete's current raw box, as a share of its height.
 FIT_MARGIN = 0.05
 
@@ -909,7 +912,7 @@ def _write_crops(
     enrollment_policy: str = "first_second",
     missing_output: str = "black",
     identity_mode: str = "keep_id",
-    crop_mode: str = "pad30",
+    crop_mode: str = DEFAULT_CROP_MODE,
 ) -> list[Path]:
     """Track the selections and write one crop video + one JSON window file per player."""
     cap = cv2.VideoCapture(str(video_path))
@@ -1219,11 +1222,12 @@ def _display_path(path: Path) -> str:
 def _prompt_crop_mode() -> str:
     print("\nCrop window:")
     keys = list(CROP_MODES)
+    default = str(keys.index(DEFAULT_CROP_MODE) + 1)
     for number, key in enumerate(keys, start=1):
         print(f"  {number}. {CROP_MODES[key][0]}")
     while True:
         try:
-            raw = input("Choose crop window [1]: ").strip() or "1"
+            raw = input(f"Choose crop window [{default}]: ").strip() or default
         except (EOFError, KeyboardInterrupt):
             raise SystemExit("\nCrop option cancelled.") from None
         if raw in {str(n) for n in range(1, len(keys) + 1)}:
@@ -1257,7 +1261,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--enroll", choices=list(ENROLLMENT_POLICIES), default="first_second")
     ap.add_argument("--identity", choices=list(IDENTITY_MODES), default="keep_id")
     ap.add_argument("--missing", choices=["black", "last_crop"], default="black")
-    ap.add_argument("--crop", choices=list(CROP_MODES), default="pad30")
+    ap.add_argument("--crop", choices=list(CROP_MODES), default=DEFAULT_CROP_MODE)
     ap.add_argument("--detector", default=YOLO_DETECT_WEIGHTS, help="YOLO weights file")
     ap.add_argument("--imgsz", type=int, default=YOLO_IMGSZ, help="YOLO input size")
     return ap.parse_args(argv)

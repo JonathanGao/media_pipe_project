@@ -15,7 +15,7 @@ coaching feedback. I'm relatively new to this: when you use a term for the first
 1. Record (side of court, aim for 60 fps)
 2. Track + crop one athlete: `track_and_crop.py` (YOLO + BoT-SORT with a frozen-appearance ReID profile,
 
-   click-to-select). Uses `yolo11s.pt` at `imgsz=1280`, identity rule `keep_id` by default.
+   click-to-select). Uses `yolo11s.pt` at `imgsz=1280`, identity rule `keep_id` and crop `feet15_fit` by default.
    Writes a `.json` of per-frame crop windows next to each crop video (maps crop pixels back to the source).
    Command-line options (`--tap x,y` instead of clicking, `--crop pad30|feet15|feet15_fit`, ...) make runs repeatable.
 3. Pose: MediaPipe PoseLandmarker via `main.py` `processVideo` (settings live in `utils.py`)
@@ -65,9 +65,13 @@ near the last position with similar box height. Athlete found on frames / total:
   Test 2 scored against the reference (share of frames on the athlete): keep_id B 98.0%, C 80.6%, D 77.2%,
   spike visible in all, 0 wrong-person frames; original rule 38.7% / 41.7% / 69.4%, spike visible in none.
   keep_id's black frames come after the spike: it re-acquires the athlete late (D) or never (C) after a walker passes.
-- Test 3 (crop window, framing only): `feet15_fit` keeps the whole athlete in the crop on 100% of frames
-  (pad30 86–95%, plain feet15 70–100%), with the athlete ~15% smaller on the canvas. Pose comparison pending:
-  MediaPipe needs `sudo apt install libgles2` on this machine (`libGLESv2.so.2` missing).
+- Test 3 (crop window): `feet15_fit` keeps the whole athlete in the crop on 100% of frames
+  (pad30 86–95%, plain feet15 70–100%), with the athlete ~15% smaller on the canvas. Pose on crops (2026-12-17),
+  mapped back through the JSON and scored against the 42 labeled frames in reps B/C/D: PCK@0.2 feet15_fit 0.827,
+  feet15 0.821, pad30 0.766 (gain mostly in rep B). feet15_fit is the default crop since 2026-12-17.
+- MediaPipe needs the system package `libgles2` (installed 2026-12-17).
+- Hand labels are backed up in git as `evaluation/labels/<video>_ground_truth.csv`
+  (`evaluation/labels/ground_truth_csv.py export|import`); 1213.mp4 has 66 labeled frames, 42 inside reps B/C/D.
 
 ## Next tasks, in order
 
@@ -80,13 +84,13 @@ Record every tracking test in `evaluation/tracking/TRACKING_LOG.md`, scored with
 
    frozen-profile ReID only when the athlete is lost, restricted to people near the last position and of  
     similar size. Run B, C, D again with the detector unchanged.
-3. Save a per-frame crop window + athlete box (JSON) from `track_and_crop.py`, accounting for the
+3. (done) Save a per-frame crop window + athlete box (JSON) from `track_and_crop.py`, accounting for the
 
    letterbox offset, so pose landmarks from a crop can be mapped back to source-video coordinates and
      scored by `evaluate_runs.py` against labels on the original video. Add a feet-anchored 1.5× crop option  
      next to the current box + 30% padding, and compare.
-   Status 2026-12-16: JSON + feet15/feet15_fit crops done, framing compared (Test 3). Still to do: pose half of the
-   comparison (needs libgles2) and hand labels on 1213.mp4 so `evaluate_runs.py` can score these reps.
+   Status 2026-12-17: done (Test 3 in TRACKING_LOG.md). Labels are scored with `evaluate_runs.py`'s functions from
+   `compare_crop_windows.py`; runs go into the database in Task 4.
 4. Pose on crops, stored in source coordinates under the source `video_id` and 1-based frame numbers,
 
    keeping MediaPipe's real visibility/presence (main.py currently overwrites them with 1.0); skip frames
