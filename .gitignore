@@ -8,3 +8,4 @@ yolov8n-pose.pt
 *.pt
 *.onnx
 .env
+demo_data/

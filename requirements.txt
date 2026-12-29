@@ -244,3 +244,17 @@ zeep==4.3.3
 zipp==4.1.2
 zxing-cpp==2.2.0
 python-dotenv
+altair==6.4.0
+itsdangerous==2.2.0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+narwhals==2.31.0
+pyarrow==26.0.1
+pydeck==0.9.4
+python-multipart==0.0.37
+referencing==0.37.0
+rpds-py==2026.12.2
+streamlit==1.69.0
+uvicorn==0.58.0
+watchdog==7.1.1
+websockets==17.4

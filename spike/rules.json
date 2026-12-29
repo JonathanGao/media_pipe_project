@@ -1,0 +1,24 @@
+{
+  "version": "2026-12-28-provisional",
+  "min_reps_measured": 6,
+  "min_share_measured": 0.5,
+  "rules": [
+    {
+      "rule_id": "R-001",
+      "rule_version": "0",
+      "metric_id": "last_two_steps_rhythm",
+      "actions": ["approach_footwork", "full_approach"],
+      "status": "provisional, pending coach review",
+      "cue": "Big step, then quick-quick",
+      "why": "Quick last steps help turn your approach speed into your jump.",
+      "fault_when": "above",
+      "threshold": null,
+      "threshold_missing_reason": "cutoff pending coach review",
+      "min_share": 0.6,
+      "same_band": null,
+      "priority": 1,
+      "coach": null,
+      "drill_ids": []
+    }
+  ]
+}

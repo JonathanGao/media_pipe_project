@@ -1,0 +1,6 @@
+[server]
+maxUploadSize = 1024
+fileWatcherType = "none"
+address = "localhost"
+[browser]
+gatherUsageStats = false

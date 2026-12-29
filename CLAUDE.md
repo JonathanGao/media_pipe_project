@@ -19,7 +19,7 @@ a sentence. Before writing code for a task, tell me your plan and which existing
 | Pose on the crop | `pose_on_crops.py` (MediaPipe PoseLandmarker; source coordinates, real visibility) | Done: PCK@0.2 0.827, median error 11.4 px on 42 labeled frames |
 | Smoothing | `smooth_run.py` (outlier removal + zero-lag low-pass) | Tested: low-pass only on legs; it blunts the arm swing |
 | Accuracy checks | `label_frames.py` (hand labels, `--frames`, `--range-s`) → `evaluate_runs.py` (PCK, MPJPE, by `frame_ranges`); `check_crop_identity.py` for tracking | In use; results in `evaluation/pose/POSE_LOG.md`, `evaluation/tracking/TRACKING_LOG.md` |
-| Measurement framework, rep finding, set summary, rules, web page | not written yet | See `PRD.md` milestones |
+| Solo-set demo on CPU (task 0) | `app.py` (Streamlit page) on `spike/`: `pose_video.py` → `reps.py` → `steps.py` → `measurements.py` (registry) → `set_summary.py` + `rules.json` → `clips.py`, run by `pipeline.py` | Works on one set, IMG_3772 (30 fps): 7/7 reps, arm swings rejected. Cutoff not set: pending coach review |
 
 Test reps from team practice (1213.mp4, 30 fps; tap = pixel on the athlete in the first frame). Still used to
 check tracking and pose; solo test sets (PRD, Evaluation) are needed for everything from Milestone 2 on.
@@ -48,6 +48,11 @@ check tracking and pose; solo test sets (PRD, Evaluation) are needed for everyth
      PRD's measurement framework describes), not in the page code.
    - Check: on 2–3 sets I film, reps found match my hand count, and the result for each set is either judged with
      "X of Y reps" or not judged with a specific reason.
+   - Status 2026-12-28: built and checked on IMG_3772.MOV only (7 full approaches; the rep-finder and step limits were
+     tuned on it, so new sets are the real test). Run `streamlit run app.py`; tests `python3 -m pytest tests`; foot
+     plants vs marks `python3 -m evaluation.events.check_events`. Results go to `demo_data/` (git-ignored).
+   - Still to do: a coach judges the rep clips, then set `threshold` (and `same_band`, for comparing sets) in
+     `spike/rules.json`; film more sets at 60 fps.
 1. Then follow the milestones in `PRD.md` from Milestone 1, back on the GPU PC, adding the tracker for sets with
    other people in frame.
 
