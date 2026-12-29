@@ -168,9 +168,14 @@ def results_screen(name: str, result: dict) -> None:
                      f"{comparison['median']:.2f}")
     with replay:
         typical = summary["typical_rep"]
-        if typical:
-            st.subheader(f"A typical rep (rep {typical})")
-            st.video(str(DATA_DIR / name / f"rep{typical}.mp4"), loop=True, autoplay=True, muted=True)
+        clips = {rep["rep"]: rep["clip"] for rep in result["reps"] if rep["rep"] not in removed}
+        if clips:
+            st.subheader("Watch a rep")
+            # The typical rep is in the key so the menu goes back to it when leaving reps out changes it.
+            shown = st.selectbox("Rep to watch", list(clips), index=list(clips).index(typical) if typical else 0,
+                                 format_func=lambda n: f"Rep {n} (typical rep)" if n == typical else f"Rep {n}",
+                                 key=f"watch-{name}-{typical}")
+            st.video(str(DATA_DIR / name / clips[shown]), loop=True, autoplay=True, muted=True)
 
     st.subheader("Every rep")
     rows = []

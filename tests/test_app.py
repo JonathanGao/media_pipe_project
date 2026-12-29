@@ -54,3 +54,17 @@ def test_whole_flow(page):
     press(page, "Open")
     press(page, "See results")
     assert "Couldn't compare: the first set was not judged" in text(page)
+
+
+def test_choose_rep_to_watch(page):
+    press(page, "Open")
+    page.checkbox[0].uncheck().run()
+    press(page, "See results")
+    menu = page.selectbox[0]
+    typical = menu.value
+    assert menu.options == [f"Rep {n} (typical rep)" if n == typical else f"Rep {n}" for n in range(2, 8)]
+    assert menu.options[menu.index].endswith("(typical rep)")
+    shown = page.get("video")[0].proto.url
+    menu.select(next(n for n in range(2, 8) if n != typical)).run()
+    assert not page.exception
+    assert page.get("video")[0].proto.url != shown
